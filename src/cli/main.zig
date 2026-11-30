@@ -7838,7 +7838,8 @@ fn discoverAndAddBundleInputs(
             }
 
             for (pkg_entry.value_ptr.*.modules.items) |*mod_state| {
-                const abs_path = mod_state.path;
+                // punkroc: a module read from a `.punk` file is bundled as that file.
+                const abs_path = punk_roc.vfs.virtualPunk(mod_state.path) orelse mod_state.path;
                 if (!build_env.isBundleableModule(pkg_entry.key_ptr.*, abs_path)) continue;
                 if (!bundled_set.contains(abs_path)) {
                     const owned_abs_path = try ctx.arena.dupe(u8, abs_path);
