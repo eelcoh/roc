@@ -86,13 +86,42 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// and of records and tuples holding them, as packed bytes.
 /// Version 56 combines version 55 with checked bindings and stored constant
 /// types that carry no iterator representation fields.
+/// Version 57 stores absent optional ids and indices as zero. Version 58
+/// gives the remaining absences explicit representations.
+/// Version 59 stores sealed type stores whose dead descriptors, pool rows and
+/// merged-away variables sealing removed, renumbering the variables checking
+/// made with every variable checking recorded outside the store. Version 60
+/// stores each checked type's identity-variable fact.
+/// Version 61 combines version 60 with these: a compile-time root whose value
+/// is data alone is stored as an image with the type it was stored at, and
+/// each strategy's entry is filed under its own key; each closed instance of a
+/// polymorphic constant is stored as a `constant_instance` root of its own,
+/// with the canonical instantiation's roots; for each use of a name a
+/// destructuring scheme alias binds, the variables of the name's scheme are
+/// recorded, with a constant's instances at the substitutions checking
+/// recorded for those uses and for dispatches to methods bound to polymorphic
+/// callable bindings; for each `to_inspect` override whose inspection instance
+/// is closed, that use's edge and the constant instances it names are
+/// recorded; and value-form bytes literals and files imported as `Str` are
+/// stored as images.
+/// Version 66 combines version 61 with these: each part holding no function
+/// of a stored value holding one is stored as an image of its own, no stored
+/// list is stored as packed bytes, and the `zst`, `scalar` and `str`
+/// constant store node forms, which no producer writes, are gone.
+/// Version 67 combines version 66 with these: a polymorphic constant's
+/// instance roots are evaluated by the compilation's own strategy, so a
+/// literal argument root records no function-holding flag, and a Solved
+/// program's data root is stored as an image at its declared rows' layout.
 /// Platform-pairing entries share it.
-const checked_envelope_version: u32 = 56;
+/// Version 68 records unchanged imported-file ranges in stored images.
+const checked_envelope_version: u32 = 68;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
-/// bindings and records their uses as explicit errors.
-const canonicalized_envelope_version: u32 = 5;
+/// bindings and records their uses as explicit errors. Version 6 stores
+/// absent optional ids and indices as zero. Version 7 gives the remaining
+/// absences explicit representations.
+const canonicalized_envelope_version: u32 = 7;
 
 /// The running compiler's admission hash for `entry`.
 pub fn entryVersionHash(comptime entry: Entry) [32]u8 {
@@ -187,8 +216,8 @@ test "module_env_layout golden value" {
     // an *intentional* layout change, bump `Constants.CACHE_VERSION` and replace the
     // golden bytes below with the ones this assertion prints.
     const golden: [32]u8 = .{
-        0x31, 0xBB, 0x97, 0x6E, 0xD9, 0xCB, 0x1D, 0x81, 0x7F, 0x7B, 0xB4, 0x93, 0x59, 0x38, 0xE8, 0xC7,
-        0x0C, 0x4A, 0x63, 0x01, 0x9B, 0xC7, 0xEA, 0x6A, 0x65, 0x91, 0x98, 0xB9, 0x18, 0x21, 0x64, 0x63,
+        0x7D, 0x74, 0x88, 0x0E, 0xEA, 0x5F, 0x31, 0x45, 0xEB, 0x13, 0x28, 0xAF, 0x84, 0xC9, 0x05, 0x69,
+        0x3A, 0x93, 0x1C, 0x46, 0xAD, 0xE5, 0x90, 0x2E, 0x9F, 0xB2, 0xC4, 0xA2, 0xE1, 0x19, 0x59, 0x90,
     };
     try std.testing.expectEqualSlices(u8, &golden, &module_env_layout);
 }

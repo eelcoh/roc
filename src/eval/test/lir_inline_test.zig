@@ -156,6 +156,7 @@ const LowerModuleOptions = struct {
     tag_reachability: bool = false,
     promote_loop_appends: bool = true,
     prove_ranges: bool = false,
+    list_in_place_map: bool = false,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     imports: []const helpers.ModuleSource = &.{},
 };
@@ -213,6 +214,7 @@ fn lowerModuleWithOptions(
             .inline_expects = options.inline_expects,
             .promote_loop_appends = .{ .value = options.promote_loop_appends },
             .prove_ranges = options.prove_ranges,
+            .list_in_place_map = options.list_in_place_map,
             .tag_reachability = options.tag_reachability,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
         },
@@ -5069,7 +5071,7 @@ test "LIR statements and procs carry resolved source locations" {
         if (loc.hasLocation()) {
             located += 1;
             try std.testing.expect(!region.isEmpty());
-            try std.testing.expect(loc.file < store.sourceFileCount());
+            try std.testing.expect(loc.fileIndex() < store.sourceFileCount());
             try std.testing.expect(loc.line >= 1);
             try std.testing.expect(loc.column >= 1);
         }
@@ -5080,7 +5082,7 @@ test "LIR statements and procs carry resolved source locations" {
     for (store.proc_locs.unsafeRawItemsForView()) |loc| {
         if (loc.hasLocation()) {
             located_procs += 1;
-            try std.testing.expect(loc.file < store.sourceFileCount());
+            try std.testing.expect(loc.fileIndex() < store.sourceFileCount());
         }
     }
     try std.testing.expect(located_procs > 0);
@@ -10377,14 +10379,14 @@ test "dispatch evidence boundary validator rejects malformed specialization inte
 
     const raw_direct_call = direct_call_index orelse return error.TestUnexpectedResult;
     const saved_direct_target = templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target;
-    templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = @fromBackingInt(@intCast(artifact.resolved_value_refs.records.items().len));
+    templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = @fromBackingInt(@intCast(artifact.resolved_value_refs.len()));
     failure = (try artifact.validateDispatchEvidence()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_value_ref_out_of_bounds, failure.kind);
     templates.specialization_interface_relations.items()[raw_direct_call].data.call.direct_target = saved_direct_target;
 
     var non_procedure_ref: ?check.CheckedArtifact.ResolvedValueRefId = null;
-    for (artifact.resolved_value_refs.records.items(), 0..) |record, i| {
-        const ref_tag = std.meta.activeTag(record.ref);
+    for (0..artifact.resolved_value_refs.len()) |i| {
+        const ref_tag = std.meta.activeTag(artifact.resolved_value_refs.ref(@fromBackingInt(@intCast(i))));
         if (ref_tag != .local_proc and
             ref_tag != .top_level_proc and
             ref_tag != .imported_proc and
@@ -10409,7 +10411,7 @@ test "dispatch evidence boundary validator rejects malformed specialization inte
     try std.testing.expectEqual(check.CheckedArtifact.DispatchEvidenceFailure.Kind.specialization_relation_local_proc_use_invalid, failure.kind);
     templates.specialization_interface_relations.items()[raw_local_use].data.local_proc_use = saved_local_ref;
 
-    const local_record = artifact.resolved_value_refs.records.items()[@backingInt(saved_local_ref)].ref.local_proc;
+    const local_record = artifact.resolved_value_refs.ref(saved_local_ref).local_proc;
     const local_scope = local_record.dispatch_scope orelse return error.TestUnexpectedResult;
     const raw_local_scope = @backingInt(local_scope);
     const saved_scope_expr = templates.dispatch_scopes.items()[raw_local_scope].checked_expr;
@@ -14127,7 +14129,7 @@ fn expectBoundedCountLoop(strategy: base.SpecializationStrategy, comptime ok_ins
         if (stmt == .assign_call) {
             const call = stmt.assign_call;
             if (call.proc == loop) {
-                if (result.store.stmtRowOrDefault(call.extra).replaces_frame) {
+                if (result.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) {
                     has_tail_transfer = true;
                 } else ordinary_self_calls += 1;
             }
@@ -14137,6 +14139,46 @@ fn expectBoundedCountLoop(strategy: base.SpecializationStrategy, comptime ok_ins
     }
     try std.testing.expectEqual(@as(usize, 0), ordinary_self_calls);
     try std.testing.expect(has_tail_transfer);
+}
+
+test "issue 13364: ARC publishes storage plans for forwarding and mixed tail groups" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\keep : a, U64 -> a
+        \\keep = |x, n| if n == 0 x else back(x, n - 1)
+        \\back : a, U64 -> a
+        \\back = |x, n| if n == 0 x else keep(x, n - 1)
+        \\relay : a, U64 -> a where [a.plus : a, a -> a]
+        \\relay = |x, n| if n == 0 x else double(x, n - 1)
+        \\double : a, U64 -> a where [a.plus : a, a -> a]
+        \\double = |x, n| if n == 0 x else relay(x + x, n - 1)
+        \\main : U64 -> U64
+        \\main = |n| keep(relay(1.U64, n), n)
+    ;
+    var lowered = try lowerModuleWithOptions(allocator, source, .none, .{ .specialization_strategy = .boxy });
+    defer lowered.deinit(allocator);
+    const result = &lowered.lowered.lir_result;
+    for ([_][]const u8{ "keep", "back", "relay", "double" }, [_]LIR.FrameCall{ .forward, .forward, .transfer, .relocate }) |name, plan| {
+        const procs = try procsNamed(allocator, result, name);
+        defer allocator.free(procs);
+        try std.testing.expect(procs.len != 0);
+        for (procs) |proc_id| {
+            const proc = result.store.getProcSpec(proc_id);
+            try std.testing.expectEqual(plan != .forward, proc.takesTailCarry());
+            var walk = try lir.BodyClone.ReachableStmts.init(&result.store, proc.body.get().?);
+            defer walk.deinit();
+            var edges: usize = 0;
+            while (try walk.next()) |id| {
+                const stmt = result.store.getCFStmt(id);
+                if (stmt != .assign_call) continue;
+                const actual = result.store.stmtRowOrDefault(stmt.assign_call.extra).frame_call;
+                if (actual == .ordinary) continue;
+                try std.testing.expectEqual(plan, actual);
+                edges += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), edges);
+        }
+    }
 }
 
 test "issue 13228: boxy tail calls when the base case returns Ok of a record" {
@@ -14592,8 +14634,9 @@ test "stored encoder_for restore lowers a shape with an optional field" {
     try std.testing.expectEqual(@as(usize, 16), stats.definitions);
     // Each of the two restored Values keeps its source static-data candidate,
     // active-binding reservation, and deferred-use reservation. These six
-    // graph slots do not add helper workers; the counts above and below pin sharing.
-    try std.testing.expectEqual(@as(usize, 214), stats.expressions);
+    // graph slots do not add helper workers; the counts above and below pin
+    // sharing. A restored Value is its stored image, one static datum.
+    try std.testing.expectEqual(@as(usize, 206), stats.expressions);
     try std.testing.expectEqual(@as(usize, 6), stats.static_candidates);
     try std.testing.expectEqual(@as(usize, 71), stats.locals);
     try std.testing.expectEqual(@as(u64, 18), stats.template_misses);
@@ -16903,4 +16946,75 @@ test "range proving: a product guarded by a hoisted limit test overflows where t
     try std.testing.expect(proved_run.termination != eval.RuntimeHostEnv.Termination.returned);
     try std.testing.expect(proved_run.events.len >= 6);
     try expectRecordedRunsEqual(plain_run, proved_run);
+}
+
+test "issue 13416 List.sort_with and List.map fold layout-resolved matches under wrappers mode" {
+    const allocator = std.testing.allocator;
+
+    // `List.sort_with` on `Str` (item size <= 96 on both 32- and 64-bit)
+    // must fold away `sort_wide` before LIR lowering even when SpecConstr runs
+    // with `.all_calls` and `projectUnusedLoopResults` rewrites `sort_impl`.
+    {
+        const sort_source =
+            \\main : U64
+            \\main = {
+            \\    sorted = List.sort_with(["b", "a", "c"], |a, b| a.order_relative_to(b))
+            \\    List.len(sorted)
+            \\}
+        ;
+        var lowered = try lowerModuleWithOptions(allocator, sort_source, .wrappers, .{ .list_in_place_map = true });
+        defer lowered.deinit(allocator);
+
+        const store = &lowered.lowered.lir_result.store;
+        var size_checks: usize = 0;
+        var quad_swap_procs: usize = 0;
+        for (0..store.procSpecCount()) |i| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+            if (store.getProcSpecImmediate(proc).body == .none) continue;
+            if (store.procDebugName(proc)) |name| {
+                if (std.mem.eql(u8, name, "quad_swap")) quad_swap_procs += 1;
+            }
+            const stmts = try procStmts(allocator, store, proc);
+            defer allocator.free(stmts);
+            for (stmts) |id| {
+                const stmt = store.getCFStmtImmediate(id);
+                if (stmt.* == .assign_low_level and stmt.assign_low_level.op == .list_item_size_at_most) size_checks += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), size_checks);
+        try std.testing.expectEqual(@as(usize, 1), quad_swap_procs);
+    }
+
+    // `List.map` from `U64` to `Str` (non-interchangeable element layouts on
+    // both widths) must fold away the in-place reuse arm before LIR lowering.
+    {
+        const map_source =
+            \\main : U64
+            \\main = {
+            \\    mapped = List.map([1.U64, 2.U64, 3.U64], |n| n.to_str())
+            \\    List.len(mapped)
+            \\}
+        ;
+        var lowered = try lowerModuleWithOptions(allocator, map_source, .wrappers, .{ .list_in_place_map = true });
+        defer lowered.deinit(allocator);
+
+        const store = &lowered.lowered.lir_result.store;
+        var reuse_checks: usize = 0;
+        var reuse_casts: usize = 0;
+        for (0..store.procSpecCount()) |i| {
+            const proc: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+            if (store.getProcSpecImmediate(proc).body == .none) continue;
+            const stmts = try procStmts(allocator, store, proc);
+            defer allocator.free(stmts);
+            for (stmts) |id| {
+                const stmt = store.getCFStmtImmediate(id);
+                if (stmt.* == .assign_low_level) {
+                    if (stmt.assign_low_level.op == .list_map_can_reuse) reuse_checks += 1;
+                    if (stmt.assign_low_level.op == .list_map_cast_unsafe) reuse_casts += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), reuse_checks);
+        try std.testing.expectEqual(@as(usize, 0), reuse_casts);
+    }
 }

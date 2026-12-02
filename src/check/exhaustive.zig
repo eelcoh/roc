@@ -44,7 +44,8 @@ const TypeView = @import("type_view.zig");
 const TypeStore = TypeView;
 // Every Var below the public integration boundary is in
 // TypeView's analysis namespace, including Pattern, Union, assumptions and
-// traversal keys. Only exportBlockers converts back to mutable source roots.
+// traversal keys. Only exportBlockers and exportClosedTails convert back to
+// mutable source roots.
 const Var = types.Var;
 const inhabitedness_memo = @import("inhabitedness_memo.zig");
 const InhabitednessMemo = inhabitedness_memo.Memo;
@@ -67,6 +68,29 @@ fn exportBlockers(store: *TypeStore, blockers: *std.ArrayList(Var)) void {
         }
     }
     blockers.shrinkRetainingCapacity(count);
+}
+
+/// `exportBlockers` for the tails a match closes, each with the row that
+/// misses its open alternative (`uncovered_rows`, by view root) when that is
+/// why it closes. Returns the rows aligned with the exported tails.
+fn exportClosedTails(
+    allocator: Allocator,
+    store: *TypeStore,
+    tails: *std.ArrayList(Var),
+    uncovered_rows: *const collections.DenseMapUnmanaged(Var, Pattern),
+) Allocator.Error![]const ?Pattern {
+    const rows = try allocator.alloc(?Pattern, tails.items.len);
+    var count: usize = 0;
+    for (tails.items) |view| {
+        const source = store.sourceVar(view) orelse continue;
+        var row = uncovered_rows.get(resolveRoot(store, view));
+        if (row) |*pattern| try pattern.detachAnalysisTypes(allocator);
+        tails.items[count] = source;
+        rows[count] = row;
+        count += 1;
+    }
+    tails.shrinkRetainingCapacity(count);
+    return rows[0..count];
 }
 
 fn exhaustiveInvariant(comptime message: []const u8, args: anytype) noreturn {
@@ -256,6 +280,8 @@ pub const BuiltinIdents = struct {
     /// Opening memo for this exhaustiveness entry point (see
     /// `NominalOpenCache`).
     open_cache: *NominalOpenCache,
+    /// Borrowed for just one match, while its type view cannot change.
+    tag_families: ?*TagFamilies = null,
     /// The Builtin module identifier
     builtin_module: Ident.Idx,
     /// List type identifiers (unqualified and Builtin-qualified)
@@ -349,21 +375,21 @@ pub const Pattern = union(enum) {
     /// Check if this pattern can ever match a value (is inhabited).
     /// A pattern is uninhabited if it matches a type with no possible values,
     /// such as an empty tag union or a constructor with uninhabited arguments.
-    pub fn isInhabited(self: Pattern, type_store: *TypeStore, builtin_idents: BuiltinIdents) error{OutOfMemory}!bool {
+    pub fn isInhabited(self: *const Pattern, type_store: *TypeStore, builtin_idents: BuiltinIdents) error{OutOfMemory}!bool {
         return self.isInhabitedWithKnownEmpty(type_store, builtin_idents, &.{});
     }
 
     /// Every node of the pattern must be inhabited; nodes are checked in
     /// source order from an explicit work list.
     pub fn isInhabitedWithKnownEmpty(
-        self: Pattern,
+        self: *const Pattern,
         type_store: *TypeStore,
         builtin_idents: BuiltinIdents,
         known_empty_vars: []const Var,
     ) error{OutOfMemory}!bool {
         var pending: std.ArrayList(Pattern) = .empty;
         defer pending.deinit(type_store.gpa);
-        try pending.append(type_store.gpa, self);
+        try pending.append(type_store.gpa, self.*);
         while (pending.pop()) |pattern| {
             const children: []const Pattern = switch (pattern) {
                 .anything => |maybe_type| {
@@ -378,7 +404,7 @@ pub const Pattern = union(enum) {
 
                 .ctor => |c| blk: {
                     // An empty closed union is uninhabited
-                    if (c.union_info.alternatives.len == 0 and !c.union_info.has_flex_extension) {
+                    if (c.union_info.alternatives.len == 0 and c.union_info.flex_extension == null) {
                         return false;
                     }
                     // All arguments must be inhabited for the pattern to be inhabited
@@ -413,16 +439,33 @@ pub const Union = struct {
     alternatives: []const CtorInfo,
     /// How to render this in error messages
     render_as: RenderAs,
-    /// True if the extension is a flex var (type not fully constrained).
-    /// This means wildcards shouldn't be marked redundant since more tags might exist.
-    has_flex_extension: bool = false,
+    /// The inferred tail. All positions sharing it must agree on closure.
+    flex_extension: ?Var = null,
 };
 
 /// Information about a single constructor
 pub const CtorInfo = struct {
     name: CtorName,
     tag_id: TagId,
-    arity: usize,
+    arity: u32,
+    /// For a tag, its payload run in the opened backing, reused from the range
+    /// gathered with the family instead of traversing the row chain again.
+    /// `.none` for the synthetic open constructor, which has no payload, and
+    /// for record, tuple, and opaque constructors, whose argument types come
+    /// from the matrix columns.
+    tag_args: CtorArgTypes,
+
+    fn tagArgs(self: CtorInfo) CtorArgTypes {
+        std.debug.assert(self.tag_args.len() == self.arity);
+        return self.tag_args;
+    }
+
+    fn inhabited(self: CtorInfo, family: Union, columns: ColumnTypes) Allocator.Error!bool {
+        return switch (family.render_as) {
+            .tag => areAllCtorArgTypesInhabited(columns.type_store, columns.builtin_idents, self.tagArgs()),
+            .tuple, .record, .opaque_type => isTypeInhabited(columns.type_store, columns.builtin_idents, columns.types[0]),
+        };
+    }
 };
 
 /// Name of a constructor - either a tag or an opaque type
@@ -444,8 +487,6 @@ pub const RenderAs = union(enum) {
     record: RecordColumns,
     /// Tuple
     tuple,
-    /// Guard synthetic constructor
-    guard,
 };
 
 /// Parallel record-column metadata used while specializing nested patterns.
@@ -601,7 +642,7 @@ pub const UnresolvedPattern = union(enum) {
         tag_name: Ident.Idx,
         args: []const UnresolvedPattern,
     },
-    /// A constructor whose union type IS known (e.g., records, tuples, guards)
+    /// A constructor whose union type IS known (e.g., records and tuples)
     known_ctor: struct {
         union_info: Union,
         tag_id: TagId,
@@ -803,28 +844,33 @@ fn convertPatternNode(
             const field_names = try allocator.alloc(Ident.Idx, destructs.len);
             const field_types = try allocator.alloc(Var, destructs.len);
 
-            for (destructs, 0..) |destruct_idx, i| {
+            var fields: usize = 0;
+            for (destructs) |destruct_idx| {
                 const destruct = store.getRecordDestruct(destruct_idx);
-                field_names[i] = destruct.label;
+                // A rest binds the remainder; it does not test a field.
+                if (destruct.kind == .Rest) continue;
+                field_names[fields] = destruct.label;
                 const sub_pattern_idx = destruct.kind.toPatternIdx();
-                field_types[i] = Can.ModuleEnv.varFrom(sub_pattern_idx);
-                try pending.append(allocator, .{ .pattern = sub_pattern_idx, .dest = &args[i] });
+                field_types[fields] = Can.ModuleEnv.varFrom(sub_pattern_idx);
+                try pending.append(allocator, .{ .pattern = sub_pattern_idx, .dest = &args[fields] });
+                fields += 1;
             }
 
             const alternatives = try allocator.alloc(CtorInfo, 1);
             alternatives[0] = .{
                 .name = .{ .tag = Ident.Idx.NONE },
                 .tag_id = .only,
-                .arity = destructs.len,
+                .arity = @intCast(fields),
+                .tag_args = .none,
             };
 
             break :node .{ .known_ctor = .{
                 .union_info = .{
                     .alternatives = alternatives,
-                    .render_as = .{ .record = .{ .names = field_names, .types = field_types } },
+                    .render_as = .{ .record = .{ .names = field_names[0..fields], .types = field_types[0..fields] } },
                 },
                 .tag_id = .only,
-                .args = args,
+                .args = args[0..fields],
             } };
         },
 
@@ -840,7 +886,8 @@ fn convertPatternNode(
             alternatives[0] = .{
                 .name = .{ .tag = Ident.Idx.NONE },
                 .tag_id = .only,
-                .arity = elem_indices.len,
+                .arity = @intCast(elem_indices.len),
+                .tag_args = .none,
             };
 
             break :node .{ .known_ctor = .{
@@ -912,17 +959,13 @@ pub fn convertMatchBranches(
 ) error{OutOfMemory}!UnresolvedRows {
     const branch_indices = store.matchBranchSlice(branches_span);
 
-    // First pass: count rows and check if any branch has a guard
+    // Reserve all alternatives, including those on guarded branches.
     var total_patterns: usize = 0;
-    var any_has_guard = false;
 
     for (branch_indices) |branch_idx| {
         const branch = store.getMatchBranch(branch_idx);
         const branch_patterns = store.sliceMatchBranchPatterns(branch.patterns);
         total_patterns += branch_patterns.len;
-        if (branch.guard != null) {
-            any_has_guard = true;
-        }
     }
 
     // Allocate space for all rows
@@ -939,37 +982,8 @@ pub fn convertMatchBranches(
 
             const converted = try convertPattern(allocator, store, numeral_keys, bp.pattern);
 
-            // If any branch has a guard, wrap all patterns in a Guard constructor
-            const final_pattern = if (any_has_guard) blk: {
-                // Guarded branches match `True`, non-guarded match anything
-                const guard_pattern: UnresolvedPattern = if (has_guard)
-                    .{ .literal = .{ .bit = true } }
-                else
-                    .anything;
-
-                const guard_args = try allocator.alloc(UnresolvedPattern, 2);
-                guard_args[0] = guard_pattern;
-                guard_args[1] = converted;
-
-                const alternatives = try allocator.alloc(CtorInfo, 1);
-                alternatives[0] = .{
-                    .name = .{ .tag = Ident.Idx.NONE },
-                    .tag_id = .only,
-                    .arity = 2,
-                };
-
-                break :blk UnresolvedPattern{ .known_ctor = .{
-                    .union_info = .{
-                        .alternatives = alternatives,
-                        .render_as = .guard,
-                    },
-                    .tag_id = .only,
-                    .args = guard_args,
-                } };
-            } else converted;
-
             const pattern_slice = try allocator.alloc(UnresolvedPattern, 1);
-            pattern_slice[0] = final_pattern;
+            pattern_slice[0] = converted;
 
             rows[row_idx] = .{
                 .patterns = pattern_slice,
@@ -1095,7 +1109,7 @@ fn buildUnionFromTagUnion(
     defer all_tags.deinit(allocator);
 
     var is_open = false;
-    var has_flex = false;
+    var flex_extension: ?Var = null;
 
     // Start with the initial tag union
     var current_tags = tag_union.tags;
@@ -1135,13 +1149,12 @@ fn buildUnionFromTagUnion(
             .flex => {
                 // Flex extension = open union, stop here
                 is_open = true;
-                has_flex = true;
+                flex_extension = ext_var;
                 break;
             },
             .rigid => {
                 // Rigid extension = open union (for exhaustiveness), stop here
                 is_open = true;
-                has_flex = false;
                 break;
             },
             .structure => |flat_type| {
@@ -1154,7 +1167,6 @@ fn buildUnionFromTagUnion(
                     .empty_tag_union => {
                         // Closed union - stop here
                         is_open = false;
-                        has_flex = false;
                         break;
                     },
                     .record,
@@ -1167,7 +1179,6 @@ fn buildUnionFromTagUnion(
                     => {
                         // Other structure types = closed for our purposes
                         is_open = false;
-                        has_flex = false;
                         break;
                     },
                 }
@@ -1180,7 +1191,6 @@ fn buildUnionFromTagUnion(
             .field_presence, .err => {
                 // Other content types = treat as closed
                 is_open = false;
-                has_flex = false;
                 break;
             },
         }
@@ -1191,11 +1201,11 @@ fn buildUnionFromTagUnion(
     const alternatives = try allocator.alloc(CtorInfo, num_alts);
 
     for (all_tags.items, 0..) |tag, i| {
-        const arg_vars = type_store.sliceVars(tag.args);
         alternatives[i] = .{
             .name = .{ .tag = tag.name },
             .tag_id = @fromBackingInt(@intCast(i)),
-            .arity = arg_vars.len,
+            .arity = tag.args.count,
+            .tag_args = .{ .vars = tag.args },
         };
     }
 
@@ -1205,13 +1215,14 @@ fn buildUnionFromTagUnion(
             .name = .{ .tag = Ident.Idx.NONE }, // Represents "#Open"
             .tag_id = @fromBackingInt(@intCast(all_tags.items.len)),
             .arity = 0,
+            .tag_args = .none,
         };
     }
 
     return .{ .success = .{
         .alternatives = alternatives,
         .render_as = .tag,
-        .has_flex_extension = has_flex,
+        .flex_extension = flex_extension,
     } };
 }
 
@@ -1356,6 +1367,9 @@ const InhabitedGraph = struct {
     /// Nodes of argument-less applications this query expands, whose settled
     /// values `query` keeps for their declarations.
     argless_nodes: std.ArrayList(struct { nominal: types.NominalType, index: usize }) = .empty,
+    /// The row walk of `rowNode`, kept with its capacity for the next row;
+    /// empty between rows.
+    row_path: std.ArrayList(RowItem) = .empty,
     stats: if (builtin.is_test) Stats else void = if (builtin.is_test) .{} else {},
 
     const Stats = struct { expanded: usize = 0, rows: usize = 0, edges: usize = 0, propagated: usize = 0 };
@@ -1377,13 +1391,11 @@ const InhabitedGraph = struct {
         /// An unconditional construction proof, never the solver's initial true.
         proven_true: bool = false,
         remaining: usize = 0,
-        first_parent: u32 = ParentLink.none,
+        first_parent: collections.OptionalU32 = .none,
     };
     const ParentLink = struct {
         parent: usize,
-        next: u32,
-
-        const none = std.math.maxInt(u32);
+        next: collections.OptionalU32,
     };
 
     fn init(gpa: Allocator, store: *TypeStore, idents: BuiltinIdents, mode: InhabitedMode) InhabitedGraph {
@@ -1428,6 +1440,7 @@ const InhabitedGraph = struct {
         self.false_nodes.deinit(self.gpa);
         self.settled_false_parents.deinit(self.gpa);
         self.argless_nodes.deinit(self.gpa);
+        self.row_path.deinit(self.gpa);
     }
 
     fn node(self: *InhabitedGraph) Allocator.Error!usize {
@@ -1453,7 +1466,7 @@ const InhabitedGraph = struct {
         } else {
             const link: u32 = @intCast(self.parent_links.items.len);
             try self.parent_links.append(self.gpa, .{ .parent = parent, .next = self.nodes.items[child].first_parent });
-            self.nodes.items[child].first_parent = link;
+            self.nodes.items[child].first_parent = .some(link);
         }
         self.nodes.items[parent].remaining += 1;
         if (comptime builtin.is_test) self.stats.edges += 1;
@@ -1490,8 +1503,10 @@ const InhabitedGraph = struct {
     /// graph's SCCs before adding payload dependencies: row cycles alone are
     /// not coinductive witnesses, while explicit recursive payloads are.
     fn rowNode(self: *InhabitedGraph, initial: RowKey) Allocator.Error!usize {
-        var path: std.ArrayList(RowItem) = .empty;
-        defer path.deinit(self.gpa);
+        // Nothing below walks another row, so one path serves every row.
+        const path = &self.row_path;
+        std.debug.assert(path.items.len == 0);
+        defer path.clearRetainingCapacity();
         const conjunction = initial.role == .record_row;
         var key = initial;
         var tail: ?usize = null;
@@ -1686,10 +1701,10 @@ const InhabitedGraph = struct {
     fn settle(self: *InhabitedGraph) Allocator.Error!void {
         while (self.settled_false_parents.pop()) |parent| try self.propagateFalse(parent);
         while (self.false_nodes.pop()) |child| {
-            var link = self.nodes.items[child].first_parent;
-            while (link != ParentLink.none) {
+            var next_link = self.nodes.items[child].first_parent;
+            while (next_link.get()) |link| {
                 const parent = self.parent_links.items[link].parent;
-                link = self.parent_links.items[link].next;
+                next_link = self.parent_links.items[link].next;
                 try self.propagateFalse(parent);
             }
         }
@@ -1995,7 +2010,9 @@ fn isSketchedPatternInhabited(
     // explicit work list: each argument's type first, then its own pattern.
     var pending: std.ArrayList(SketchedInhabitedItem) = .empty;
     defer pending.deinit(allocator);
-    try pending.append(allocator, .{ .pattern = .{ .pattern = patterns[0], .type_var = column_types.types[0] } });
+    for (patterns, column_types.types) |pattern, col| {
+        try pending.append(allocator, .{ .pattern = .{ .pattern = pattern, .type_var = col } });
+    }
 
     while (pending.pop()) |item| {
         switch (item) {
@@ -2007,15 +2024,9 @@ fn isSketchedPatternInhabited(
             .pattern => |at| switch (at.pattern) {
                 .ctor => |c| {
                     // Look up the union type to get tag_id and argument types
-                    const union_result = try getUnionFromType(allocator, type_store, builtin_idents, at.type_var);
-                    const union_info = switch (union_result) {
-                        .success => |u| u,
-                        .not_a_union => return error.TypeError,
-                    };
-                    const tag_id = findTagId(union_info, c.tag_name) orelse return error.TypeError;
-
-                    // Get the constructor's argument types
-                    const arg_types = try getCtorArgTypes(type_store, builtin_idents, at.type_var, tag_id);
+                    const family = try tagFamily(allocator, type_store, builtin_idents, at.type_var);
+                    const tag_id = family.names.get(c.tag_name.idx) orelse return error.TypeError;
+                    const arg_types = family.info.alternatives[tag_id.toInt()].tagArgs();
 
                     // Check if any argument type is uninhabited, and also
                     // check nested patterns
@@ -2029,9 +2040,20 @@ fn isSketchedPatternInhabited(
                     }
                     std.mem.reverse(SketchedInhabitedItem, pending.items[start..]);
                 },
-                // known_ctor is for records - records are always inhabited (unless they have uninhabited fields,
-                // but that's checked via their field types, not the pattern structure)
-                .known_ctor => {},
+                .known_ctor => |ctor| {
+                    if (!try isTypeInhabited(type_store, builtin_idents, at.type_var)) return false;
+                    if (ctor.union_info.render_as == .record) {
+                        for (ctor.args, ctor.union_info.render_as.record.types) |arg, field_type| {
+                            try pending.append(allocator, .{ .pattern = .{ .pattern = arg, .type_var = field_type } });
+                        }
+                    } else {
+                        const arg_types = try getCtorArgTypes(type_store, builtin_idents, at.type_var, ctor.tag_id);
+                        if (arg_types.len() != ctor.args.len) return error.TypeError;
+                        for (ctor.args, 0..) |arg, i| {
+                            try pending.append(allocator, .{ .pattern = .{ .pattern = arg, .type_var = arg_types.get(type_store, i) } });
+                        }
+                    }
+                },
                 .anything => {
                     // Wildcard - check if the type itself is uninhabited
                     if (!try isTypeInhabited(type_store, builtin_idents, at.type_var)) return false;
@@ -2045,6 +2067,7 @@ fn isSketchedPatternInhabited(
                     // Check if element type is inhabited
                     const elem_type = try getListElemType(type_store, builtin_idents, at.type_var);
                     if (!try isTypeInhabited(type_store, builtin_idents, elem_type)) return false;
+                    for (l.elements) |elem| try pending.append(allocator, .{ .pattern = .{ .pattern = elem, .type_var = elem_type } });
                 },
             },
         }
@@ -2057,21 +2080,19 @@ const SketchedInhabitedItem = union(enum) {
     pattern: struct { pattern: UnresolvedPattern, type_var: Var },
 };
 
-/// Find the tag_id for a tag name within a union.
-/// Uses Ident.Idx equality directly.
-fn findTagId(union_info: Union, tag_name: Ident.Idx) ?TagId {
-    for (union_info.alternatives) |alt| {
-        const alt_ident = switch (alt.name) {
-            .tag => |t| if (t.eql(Ident.Idx.NONE)) continue else t,
-            .opaque_type => |o| o,
-        };
-        if (alt_ident.eql(tag_name)) {
-            // Return the stored tag_id, not the array position.
-            // The tag_id preserves the original index for getCtorArgTypes.
-            return alt.tag_id;
-        }
-    }
-    return null;
+const TagFamily = struct { info: Union, names: TagIdsByName };
+const TagFamilies = collections.DenseMapUnmanaged(Var, TagFamily);
+
+fn tagFamily(allocator: Allocator, store: *TypeStore, idents: BuiltinIdents, column: Var) PatternResolveError!TagFamily {
+    const root = resolveRoot(store, column);
+    if (idents.tag_families) |families| if (families.get(root)) |family| return family;
+    const info = switch (try getUnionFromType(allocator, store, idents, root)) {
+        .success => |u| u,
+        .not_a_union => return error.TypeError,
+    };
+    const family: TagFamily = .{ .info = info, .names = try tagIdsByName(allocator, info) };
+    if (idents.tag_families) |families| try families.put(allocator, root, family);
+    return family;
 }
 
 /// Constructor ids of a union by constructor name, so a constructor pattern
@@ -2422,11 +2443,10 @@ pub const ColumnTypes = struct {
 
         // Look up the tag's payload types from types[0]
         const payload_types = try getCtorArgTypes(self.type_store, self.builtin_idents, self.types[0], tag_id);
+        return self.specializeByPayloads(allocator, payload_types, expected_arity);
+    }
 
-        // For tag unions, the arity should match exactly.
-        // For records, the pattern might destructure fewer fields than the actual type has.
-        // Currently, we don't handle records by field name, so return TypeError to skip
-        // exhaustiveness checking in that case.
+    fn specializeByPayloads(self: ColumnTypes, allocator: Allocator, payload_types: CtorArgTypes, expected_arity: usize) PatternResolveError!ColumnTypes {
         if (payload_types.len() != expected_arity) {
             return error.TypeError;
         }
@@ -2463,23 +2483,6 @@ pub const ColumnTypes = struct {
         @memcpy(new_types[0..record.types.len], record.types);
         if (self.types.len > 1) {
             @memcpy(new_types[record.types.len..], self.types[1..]);
-        }
-
-        return .{ .types = new_types, .type_store = self.type_store, .builtin_idents = self.builtin_idents };
-    }
-
-    /// Specialize a synthetic guard constructor.
-    ///
-    /// Guard wrappers are not real scrutinee constructors. They add one column
-    /// for the guard condition and one column for the original pattern.
-    pub fn specializeByGuard(self: ColumnTypes, allocator: std.mem.Allocator) error{OutOfMemory}!ColumnTypes {
-        std.debug.assert(self.types.len > 0);
-
-        const new_types = try allocator.alloc(Var, self.types.len + 1);
-        new_types[0] = self.types[0];
-        new_types[1] = self.types[0];
-        if (self.types.len > 1) {
-            @memcpy(new_types[2..], self.types[1..]);
         }
 
         return .{ .types = new_types, .type_store = self.type_store, .builtin_idents = self.builtin_idents };
@@ -2603,6 +2606,7 @@ fn buildListCtorsForChecking(
 pub const SketchedMatrix = struct {
     rows: []const []const UnresolvedPattern,
     allocator: std.mem.Allocator,
+    tag_partition: ?*const TagPartition = null,
 
     pub fn init(allocator: std.mem.Allocator, rows: []const []const UnresolvedPattern) SketchedMatrix {
         return .{ .rows = rows, .allocator = allocator };
@@ -2610,6 +2614,16 @@ pub const SketchedMatrix = struct {
 
     pub fn isEmpty(self: SketchedMatrix) bool {
         return self.rows.len == 0;
+    }
+
+    fn indexTags(self: SketchedMatrix) Allocator.Error!SketchedMatrix {
+        if (self.tag_partition != null) return self;
+        const index = try self.allocator.create(TagPartition);
+        index.* = .{};
+        for (self.rows, 0..) |row, i| try index.add(self.allocator, row, i);
+        var result = self;
+        result.tag_partition = index;
+        return result;
     }
 
     /// Get the first column of patterns
@@ -2623,6 +2637,40 @@ pub const SketchedMatrix = struct {
     }
 };
 
+/// A constructor sees only its own rows and rows not headed by a tag. Keep
+/// the latter once, interleaving the two lists in original order at lookup.
+const TagPartition = struct {
+    named: collections.DenseMapUnmanaged(u29, std.ArrayList(usize)) = .empty,
+    other: std.ArrayList(usize) = .empty,
+
+    fn add(self: *TagPartition, gpa: Allocator, row: []const UnresolvedPattern, i: usize) Allocator.Error!void {
+        if (row.len == 0 or row[0] != .ctor) return self.other.append(gpa, i);
+        const place = try self.named.getOrPut(gpa, row[0].ctor.tag_name.idx);
+        if (!place.found_existing) place.value_ptr.* = .empty;
+        try place.value_ptr.append(gpa, i);
+    }
+
+    fn candidates(self: *const TagPartition, matrix: SketchedMatrix, name: ?Ident.Idx) Allocator.Error![]const []const UnresolvedPattern {
+        const named: []const usize = if (name) |n| if (self.named.get(n.idx)) |bucket| bucket.items else &.{} else &.{};
+        const others = self.other.items;
+        if (others.len == 0 and named.len == 1) return matrix.rows[named[0]..][0..1];
+        if (others.len == matrix.rows.len) return matrix.rows;
+        const result = try matrix.allocator.alloc([]const UnresolvedPattern, named.len + others.len);
+        var i: usize = 0;
+        var j: usize = 0;
+        for (result) |*slot| {
+            if (j == others.len or (i < named.len and named[i] < others[j])) {
+                slot.* = matrix.rows[named[i]];
+                i += 1;
+            } else {
+                slot.* = matrix.rows[others[j]];
+                j += 1;
+            }
+        }
+        return result;
+    }
+};
+
 /// Result of collecting constructors from the first column of a sketched matrix.
 /// When resolving fails, returns an error.
 const CollectedCtorsSketched = union(enum) {
@@ -2630,8 +2678,7 @@ const CollectedCtorsSketched = union(enum) {
     non_exhaustive_wildcards,
     /// Specific tag constructors found
     ctors: struct {
-        found: []const TagId,
-        /// The same constructors as `found`, for constant-time membership.
+        /// Constructor IDs named in this column.
         found_set: collections.DenseMap(TagId, void),
         union_info: Union,
         /// `union_info`'s constructor ids by name.
@@ -2664,6 +2711,7 @@ fn collectCtorsSketched(
     var found_literal = false;
     var found_wildcard = false;
     var union_info: ?Union = null;
+    var family_ids: ?TagIdsByName = null;
 
     // For records, collect all unique field names from all patterns
     var all_record_fields: RecordFieldUnion = .{};
@@ -2674,13 +2722,11 @@ fn collectCtorsSketched(
             .ctor => |c| {
                 found_ctor = true;
                 if (union_info == null) {
-                    const union_result = try getUnionFromType(allocator, type_store, builtin_idents, first_col_type);
-                    switch (union_result) {
-                        .success => |u| union_info = u,
-                        .not_a_union => return error.TypeError,
-                    }
+                    const family = try tagFamily(allocator, type_store, builtin_idents, first_col_type);
+                    union_info = family.info;
+                    family_ids = family.names;
                     // Verify tag exists
-                    if (findTagId(union_info.?, c.tag_name) == null) {
+                    if (!family.names.contains(c.tag_name.idx)) {
                         return error.TypeError;
                     }
                 }
@@ -2698,7 +2744,7 @@ fn collectCtorsSketched(
                             try all_record_fields.add(allocator, field, field_type);
                         }
                     },
-                    .tag, .opaque_type, .tuple, .guard => {},
+                    .tag, .opaque_type, .tuple => {},
                 }
             },
             .list => {
@@ -2714,7 +2760,7 @@ fn collectCtorsSketched(
     }
 
     if (found_ctor) {
-        const tag_ids = try tagIdsByName(allocator, union_info.?);
+        const tag_ids = family_ids orelse try tagIdsByName(allocator, union_info.?);
         // Collect all unique tag IDs
         var tag_set = collections.DenseMap(TagId, void).init(allocator);
         for (first_col) |pat| {
@@ -2730,12 +2776,6 @@ fn collectCtorsSketched(
             }
         }
 
-        var found_tags: std.ArrayList(TagId) = .empty;
-        var it = tag_set.keyIterator();
-        while (it.next()) |key| {
-            try found_tags.append(allocator, key.*);
-        }
-
         // For records, update union_info to include all fields
         var result_union_info = union_info.?;
         if (is_record and all_record_fields.names.items.len > 0) {
@@ -2747,15 +2787,15 @@ fn collectCtorsSketched(
                 const new_alts = try allocator.alloc(CtorInfo, 1);
                 new_alts[0] = .{
                     .tag_id = result_union_info.alternatives[0].tag_id,
-                    .arity = all_fields.len,
+                    .arity = @intCast(all_fields.len),
                     .name = result_union_info.alternatives[0].name,
+                    .tag_args = .none,
                 };
                 result_union_info.alternatives = new_alts;
             }
         }
 
         return .{ .ctors = .{
-            .found = try found_tags.toOwnedSlice(allocator),
             .found_set = tag_set,
             .union_info = result_union_info,
             .tag_ids = tag_ids,
@@ -2847,7 +2887,11 @@ fn specializeByConstructorSketched(
     union_info: Union,
     tag_ids_by_name: *const TagIdsByName,
 ) error{OutOfMemory}!SketchedMatrix {
-    var new_rows = try SpecializedRows.init(allocator, matrix.rows.len);
+    const rows = if (matrix.tag_partition != null and union_info.render_as == .tag)
+        try matrix.tag_partition.?.candidates(matrix, ctorNameIdent(union_info.alternatives[tag_id.toInt()].name))
+    else
+        matrix.rows;
+    var new_rows = try SpecializedRows.init(allocator, rows.len);
     // A record row's field name -> its position among the row's fields.
     var pat_positions: collections.DenseMapUnmanaged(u29, usize) = .empty;
     defer pat_positions.deinit(allocator);
@@ -2855,10 +2899,10 @@ fn specializeByConstructorSketched(
     // For records, get the target field names we're specializing by
     const target_fields: ?[]const Ident.Idx = switch (union_info.render_as) {
         .record => |record| record.names,
-        .tag, .opaque_type, .tuple, .guard => null,
+        .tag, .opaque_type, .tuple => null,
     };
 
-    for (matrix.rows) |row| {
+    for (rows) |row| {
         if (row.len == 0) continue;
 
         const first = row[0];
@@ -2879,7 +2923,7 @@ fn specializeByConstructorSketched(
                         // Get this pattern's field names
                         const pat_fields: []const Ident.Idx = switch (kc.union_info.render_as) {
                             .record => |record| record.names,
-                            .tag, .opaque_type, .tuple, .guard => &[_]Ident.Idx{}, // Shouldn't happen for records
+                            .tag, .opaque_type, .tuple => &[_]Ident.Idx{}, // Shouldn't happen for records
                         };
 
                         // Build the new row with fields aligned to target order
@@ -3067,6 +3111,11 @@ const ExhaustiveCtx = struct {
     builtin_idents: BuiltinIdents,
     ext_vars_to_close: *std.ArrayList(Var),
     ext_vars_to_keep_open: *std.ArrayList(Var),
+    kept_open: *const collections.DenseMapUnmanaged(Var, void),
+    /// Inference tails this check closes because coverage needs them closed.
+    closed_for_coverage: *const collections.DenseMapUnmanaged(Var, void),
+    /// Inference tails whose open alternative some row of the walk misses.
+    open_misses: *std.ArrayList(Var),
 };
 
 /// One specialized matrix to check.
@@ -3089,11 +3138,9 @@ const ExhaustiveFrame = union(enum) {
     lists: ExhaustiveListsFrame,
 };
 
-/// Constructors of the first column checked one at a time. `.all` checks
-/// every inhabited alternative's payloads; `.missing` checks only the
-/// alternatives no row names.
+/// Check each possible constructor. Seeing a constructor in a row does not
+/// imply that the row covers every payload of that constructor.
 const ExhaustiveCtorsFrame = struct {
-    mode: enum { all, missing },
     /// Missing rows found so far, across every alternative checked.
     found_rows: std.ArrayListUnmanaged([]const Pattern) = .empty,
     matrix: SketchedMatrix,
@@ -3101,9 +3148,6 @@ const ExhaustiveCtorsFrame = struct {
     alternatives: []const CtorInfo,
     union_info: Union,
     tag_ids_by_name: TagIdsByName,
-    first_col_type: Var,
-    found_set: collections.DenseMap(TagId, void),
-    close_open_extension: bool,
     constructed_tags: ?[]const Ident.Idx,
     index: usize = 0,
     alt: CtorInfo = undefined,
@@ -3160,15 +3204,89 @@ pub fn checkExhaustiveSketched(
     column_types: ColumnTypes,
     ext_vars_to_close: *std.ArrayList(Var),
     ext_vars_to_keep_open: *std.ArrayList(Var),
+    uncovered_rows: *collections.DenseMapUnmanaged(Var, Pattern),
     constructed_tags: ?[]const Ident.Idx,
 ) PatternResolveError!MissingRows {
+    var kept_open: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer kept_open.deinit(allocator);
+    var closed_for_coverage: collections.DenseMapUnmanaged(Var, void) = .empty;
+    defer closed_for_coverage.deinit(allocator);
+    var open_misses: std.ArrayList(Var) = .empty;
+    defer open_misses.deinit(allocator);
     const ctx: ExhaustiveCtx = .{
         .allocator = allocator,
         .type_store = type_store,
         .builtin_idents = builtin_idents,
         .ext_vars_to_close = ext_vars_to_close,
         .ext_vars_to_keep_open = ext_vars_to_keep_open,
+        .kept_open = &kept_open,
+        .closed_for_coverage = &closed_for_coverage,
+        .open_misses = &open_misses,
     };
+    // A wildcard in one specialization can keep open a tail that another
+    // specialization assumed it could close. Only replay if a newly
+    // discovered keep-open fact invalidated an actual closure assumption.
+    // A wildcard keeps an inference tail open only where it covers the
+    // tail's open alternative. When some row misses that alternative, the
+    // match closes the tail at every position sharing it, and the walk
+    // replays with the tail closed.
+    while (true) {
+        ext_vars_to_close.clearRetainingCapacity();
+        ext_vars_to_keep_open.clearRetainingCapacity();
+        open_misses.clearRetainingCapacity();
+        const missing = try walkExhaustiveness(ctx, matrix, column_types, constructed_tags);
+        if (missing.len != 0) {
+            var closed_more = false;
+            for (open_misses.items) |ext| {
+                if (closed_for_coverage.contains(ext)) continue;
+                const row = try uncoveredOpenRow(allocator, type_store, missing, ext) orelse continue;
+                try closed_for_coverage.put(allocator, ext, {});
+                try uncovered_rows.put(allocator, ext, row);
+                closed_more = true;
+            }
+            if (closed_more) continue;
+        }
+        if (ext_vars_to_close.items.len == 0 or ext_vars_to_keep_open.items.len == 0) return missing;
+        for (ext_vars_to_keep_open.items) |ext| try kept_open.put(allocator, ext, {});
+        for (ext_vars_to_close.items) |ext| {
+            if (kept_open.contains(ext) and !closed_for_coverage.contains(resolveRoot(type_store, ext))) break;
+        } else return missing;
+    }
+}
+
+/// The first of `missing`, the rows a walk left uncovered, that leaves the
+/// open alternative of the inferred tail `ext` uncovered, if one does. A row
+/// has the walk's one scrutinee column.
+fn uncoveredOpenRow(allocator: std.mem.Allocator, type_store: *TypeStore, missing: MissingRows, ext: Var) Allocator.Error!?Pattern {
+    var pending: std.ArrayList(Pattern) = .empty;
+    defer pending.deinit(allocator);
+    for (missing) |row| {
+        std.debug.assert(row.len == 1);
+        pending.clearRetainingCapacity();
+        try pending.append(allocator, row[0]);
+        while (pending.pop()) |pattern| switch (pattern) {
+            .anything, .literal => {},
+            .list => |list| try pending.appendSlice(allocator, list.elements),
+            .ctor => |ctor| {
+                const alt = ctor.union_info.alternatives[ctor.tag_id.toInt()];
+                const open = ctor.union_info.render_as == .tag and switch (alt.name) {
+                    .tag => |tag| tag.isNone(),
+                    .opaque_type => false,
+                };
+                if (open) {
+                    if (ctor.union_info.flex_extension) |flex| {
+                        if (resolveRoot(type_store, flex) == ext) return row[0];
+                    }
+                }
+                try pending.appendSlice(allocator, ctor.args);
+            },
+        };
+    }
+    return null;
+}
+
+fn walkExhaustiveness(ctx: ExhaustiveCtx, matrix: SketchedMatrix, column_types: ColumnTypes, constructed_tags: ?[]const Ident.Idx) PatternResolveError!MissingRows {
+    const allocator = ctx.allocator;
     var frames: std.ArrayList(ExhaustiveFrame) = .empty;
     defer frames.deinit(allocator);
 
@@ -3219,9 +3337,14 @@ fn exhaustiveEnter(
     const close_open_extension = call.close_open_extension;
     const n = column_types.len();
 
-    // Base case: an empty matrix matches nothing, so the row of typed
-    // wildcards (with no columns, the empty row) is missing.
-    if (matrix.isEmpty()) return .{ .done = try wildcardMissingRows(allocator, column_types) };
+    // An empty matrix covers nothing. It misses a value only if the
+    // remaining product has one (including the zero-column product).
+    if (matrix.isEmpty()) {
+        for (column_types.types) |col| {
+            if (!try isTypeInhabited(type_store, builtin_idents, col)) return .{ .done = &.{} };
+        }
+        return .{ .done = try wildcardMissingRows(allocator, column_types) };
+    }
 
     // Some row matches every value of no columns.
     if (n == 0) return .{ .done = &.{} };
@@ -3245,20 +3368,19 @@ fn exhaustiveEnter(
         },
 
         .ctors => |ctor_info| {
-            const num_found = ctor_info.found.len;
             const num_alts = ctor_info.union_info.alternatives.len;
 
             // If the union is open and has wildcards, mark its ext var as
             // keep-open to prevent a different specialized branch from closing it.
-            if (ctor_info.union_info.has_flex_extension and ctor_info.has_wildcards) {
-                try collectFlexExtVars(allocator, type_store, first_col_type, ctx.ext_vars_to_keep_open);
-            }
+            const flex = ctor_info.union_info.flex_extension;
+            const closed_for_coverage = if (flex) |ext| ctx.closed_for_coverage.contains(resolveRoot(type_store, ext)) else false;
+            if (flex) |ext| if (ctor_info.has_wildcards and !closed_for_coverage) try ctx.ext_vars_to_keep_open.append(allocator, ext);
 
             // Detect exhaustive open unions: all real tags covered, no wildcards.
             // The only "missing" constructor is the synthetic #Open.
             // Record the ext var for closing and recurse into payloads.
-            std.debug.assert(num_found <= num_alts);
-            const has_open_synthetic = if (num_alts > 0) switch (ctor_info.union_info.alternatives[num_alts - 1].name) {
+            std.debug.assert(ctor_info.found_set.count() <= num_alts);
+            const has_open_synthetic = if (ctor_info.union_info.render_as == .tag and num_alts > 0) switch (ctor_info.union_info.alternatives[num_alts - 1].name) {
                 .tag => |tag| tag.isNone(),
                 .opaque_type => false,
             } else false;
@@ -3267,55 +3389,31 @@ fn exhaustiveEnter(
             else
                 ctor_info.union_info.alternatives;
             var all_inhabited_real_ctors_found = true;
-            if (ctor_info.union_info.has_flex_extension or close_open_extension) {
+            const can_close = closed_for_coverage or (flex != null and !ctor_info.has_wildcards and !ctx.kept_open.contains(flex.?));
+            const omit_open = has_open_synthetic and (can_close or close_open_extension);
+            if (closed_for_coverage) {
+                try ctx.ext_vars_to_close.append(allocator, flex.?);
+            } else if (can_close) {
                 for (real_alternatives) |alt| {
+                    if (ctor_info.found_set.contains(alt.tag_id)) continue;
                     if (ctorNeverConstructed(call.constructed_tags, ctor_info.union_info, alt)) continue;
-                    const arg_types = try getCtorArgTypes(type_store, builtin_idents, first_col_type, alt.tag_id);
-                    if (!try areAllCtorArgTypesInhabited(type_store, builtin_idents, arg_types)) {
+                    if (!try alt.inhabited(ctor_info.union_info, column_types)) {
                         continue;
                     }
 
-                    if (!ctor_info.found_set.contains(alt.tag_id)) {
-                        all_inhabited_real_ctors_found = false;
-                        break;
-                    }
+                    all_inhabited_real_ctors_found = false;
+                    break;
+                }
+                if (all_inhabited_real_ctors_found) {
+                    try ctx.ext_vars_to_close.append(allocator, flex.?);
                 }
             }
-
-            const frame: ExhaustiveCtorsFrame = if ((ctor_info.union_info.has_flex_extension or close_open_extension) and
-                has_open_synthetic and
-                !ctor_info.has_wildcards and
-                all_inhabited_real_ctors_found)
-            blk: {
-                if (ctor_info.union_info.has_flex_extension) {
-                    try collectFlexExtVars(allocator, type_store, first_col_type, ctx.ext_vars_to_close);
-                }
-
-                // Check all real constructors' payloads (skip #Open synthetic).
-                break :blk .{
-                    .mode = .all,
-                    .matrix = matrix,
-                    .column_types = column_types,
-                    .alternatives = real_alternatives,
-                    .union_info = ctor_info.union_info,
-                    .tag_ids_by_name = ctor_info.tag_ids,
-                    .first_col_type = first_col_type,
-                    .found_set = ctor_info.found_set,
-                    .close_open_extension = close_open_extension,
-                    .constructed_tags = call.constructed_tags,
-                };
-            } else .{
-                // Check missing constructors, or when all constructors are
-                // covered, check each one's payloads.
-                .mode = if (num_found < num_alts) .missing else .all,
-                .matrix = matrix,
+            const frame: ExhaustiveCtorsFrame = .{
+                .matrix = if (ctor_info.union_info.render_as == .tag) try matrix.indexTags() else matrix,
                 .column_types = column_types,
-                .alternatives = ctor_info.union_info.alternatives,
+                .alternatives = if (omit_open) real_alternatives else ctor_info.union_info.alternatives,
                 .union_info = ctor_info.union_info,
                 .tag_ids_by_name = ctor_info.tag_ids,
-                .first_col_type = first_col_type,
-                .found_set = ctor_info.found_set,
-                .close_open_extension = close_open_extension,
                 .constructed_tags = call.constructed_tags,
             };
             try frames.append(allocator, .{ .ctors = frame });
@@ -3356,8 +3454,6 @@ fn exhaustiveResume(
     input: ?MissingRows,
 ) PatternResolveError!ExhaustiveStep {
     const allocator = ctx.allocator;
-    const type_store = ctx.type_store;
-    const builtin_idents = ctx.builtin_idents;
     switch (frame.*) {
         .prepend_anything => |first_type| {
             const rows = input.?;
@@ -3369,14 +3465,11 @@ fn exhaustiveResume(
         .ctors => |*ctors| {
             if (input) |rows| {
                 const alt = ctors.alt;
-                // The #Open synthetic tag (arity 0, no name) represents
-                // "possibly more constructors". For flex extensions it is
-                // skipped because the union will be closed. For rigid
-                // extensions (from annotations), #Open represents real
-                // unknown tags and must be reported as missing.
-                const skip_open = ctors.mode == .missing and alt.name.tag.isNone() and
-                    (ctors.union_info.has_flex_extension or ctors.close_open_extension);
-                if (!skip_open) for (rows) |missing| {
+                const open_ext: ?Var = if (ctors.union_info.render_as == .tag and switch (alt.name) {
+                    .tag => |tag| tag.isNone(),
+                    .opaque_type => false,
+                }) ctors.union_info.flex_extension else null;
+                for (rows) |missing| {
                     const split = splitMissingRow(missing, alt.arity, ctors.column_types.len());
                     const missing_pattern = Pattern{ .ctor = .{
                         .union_info = ctors.union_info,
@@ -3385,14 +3478,14 @@ fn exhaustiveResume(
                     } };
                     if (try missing_pattern.isInhabited(ctors.column_types.type_store, ctors.column_types.builtin_idents)) {
                         try ctors.found_rows.append(allocator, try missingRowWithHead(allocator, missing_pattern, split.rest));
+                        if (open_ext) |ext| try ctx.open_misses.append(allocator, resolveRoot(ctx.type_store, ext));
                     }
-                };
+                }
             }
 
             while (ctors.index < ctors.alternatives.len) {
                 const alt = ctors.alternatives[ctors.index];
                 ctors.index += 1;
-                if (ctors.mode == .missing and ctors.found_set.contains(alt.tag_id)) continue;
 
                 // A constructor the scrutinee's value expression never
                 // constructs needs no branch at the root.
@@ -3400,8 +3493,7 @@ fn exhaustiveResume(
 
                 // Skip uninhabited constructors - they don't need to be matched
                 // because no values of that constructor can exist.
-                const arg_types = try getCtorArgTypes(type_store, builtin_idents, ctors.first_col_type, alt.tag_id);
-                if (!try areAllCtorArgTypesInhabited(type_store, builtin_idents, arg_types)) {
+                if (!try alt.inhabited(ctors.union_info, ctors.column_types)) {
                     continue;
                 }
 
@@ -3417,8 +3509,8 @@ fn exhaustiveResume(
                 // Use field-name-based lookup for records, positional for everything else
                 const specialized_types = switch (ctors.union_info.render_as) {
                     .record => |record| try ctors.column_types.specializeByRecordPattern(allocator, record),
-                    .guard => try ctors.column_types.specializeByGuard(allocator),
-                    .tag, .opaque_type, .tuple => try ctors.column_types.specializeByConstructor(allocator, alt.tag_id, alt.arity),
+                    .tag => try ctors.column_types.specializeByPayloads(allocator, alt.tagArgs(), alt.arity),
+                    .opaque_type, .tuple => try ctors.column_types.specializeByConstructor(allocator, alt.tag_id, alt.arity),
                 };
                 ctors.alt = alt;
                 ctors.specialized = specialized;
@@ -3474,7 +3566,6 @@ const UsefulFrame = struct {
     matrix: SketchedMatrix,
     rest: []const UnresolvedPattern,
     column_types: ColumnTypes,
-    first_col_type: Var,
     index: usize = 0,
     kind: union(enum) {
         /// A wildcard against fully covered constructors: every inhabited
@@ -3525,7 +3616,7 @@ pub fn isUsefulSketched(
                 _ = frames.pop();
                 continue;
             }
-            if (try usefulNext(allocator, type_store, builtin_idents, &frames.items[frames.items.len - 1])) |child| {
+            if (try usefulNext(allocator, &frames.items[frames.items.len - 1])) |child| {
                 call = child;
                 continue :next_call;
             }
@@ -3539,8 +3630,6 @@ pub fn isUsefulSketched(
 /// The next specialization of the frame's row, or null when none is left.
 fn usefulNext(
     allocator: std.mem.Allocator,
-    type_store: *TypeStore,
-    builtin_idents: BuiltinIdents,
     frame: *UsefulFrame,
 ) PatternResolveError!?UsefulCall {
     const rest = frame.rest;
@@ -3550,8 +3639,7 @@ fn usefulNext(
             const alt = union_info.alternatives[frame.index];
             frame.index += 1;
             // Skip uninhabited constructors
-            const arg_types = try getCtorArgTypes(type_store, builtin_idents, frame.first_col_type, alt.tag_id);
-            if (!try areAllCtorArgTypesInhabited(type_store, builtin_idents, arg_types)) {
+            if (!try alt.inhabited(union_info, frame.column_types)) {
                 continue;
             }
 
@@ -3567,8 +3655,8 @@ fn usefulNext(
             // Use field-name-based lookup for records, positional for everything else
             const specialized_types = switch (union_info.render_as) {
                 .record => |record| try frame.column_types.specializeByRecordPattern(allocator, record),
-                .guard => try frame.column_types.specializeByGuard(allocator),
-                .tag, .opaque_type, .tuple => try frame.column_types.specializeByConstructor(allocator, alt.tag_id, alt.arity),
+                .tag => try frame.column_types.specializeByPayloads(allocator, alt.tagArgs(), alt.arity),
+                .opaque_type, .tuple => try frame.column_types.specializeByConstructor(allocator, alt.tag_id, alt.arity),
             };
 
             const extended = try wildcardRow(allocator, alt.arity, rest);
@@ -3656,12 +3744,9 @@ fn usefulEnter(
 
     switch (first) {
         .ctor => |c| {
-            const union_result = try getUnionFromType(allocator, type_store, builtin_idents, first_col_type);
-            const union_info = switch (union_result) {
-                .success => |u| u,
-                .not_a_union => return error.TypeError,
-            };
-            const tag_ids = try tagIdsByName(allocator, union_info);
+            const family = try tagFamily(allocator, type_store, builtin_idents, first_col_type);
+            const union_info = family.info;
+            const tag_ids = family.names;
             const tag_id = tag_ids.get(c.tag_name.idx) orelse return error.TypeError;
 
             const specialized = try specializeByConstructorSketched(
@@ -3672,7 +3757,7 @@ fn usefulEnter(
                 union_info,
                 &tag_ids,
             );
-            const specialized_types = try column_types.specializeByConstructor(allocator, tag_id, c.args.len);
+            const specialized_types = try column_types.specializeByPayloads(allocator, union_info.alternatives[tag_id.toInt()].tagArgs(), c.args.len);
 
             const extended_row = try concatRow(allocator, c.args, rest);
 
@@ -3703,7 +3788,7 @@ fn usefulEnter(
                                             try all_fields.add(allocator, field, field_type);
                                         }
                                     },
-                                    .tag, .opaque_type, .tuple, .guard => {},
+                                    .tag, .opaque_type, .tuple => {},
                                 }
                             },
                             .anything, .literal, .str_pattern, .ctor, .list => {},
@@ -3718,13 +3803,14 @@ fn usefulEnter(
                         const new_alts = try allocator.alloc(CtorInfo, 1);
                         new_alts[0] = .{
                             .tag_id = merged_union_info.alternatives[0].tag_id,
-                            .arity = all_fields_slice.len,
+                            .arity = @intCast(all_fields_slice.len),
                             .name = merged_union_info.alternatives[0].name,
+                            .tag_args = .none,
                         };
                         merged_union_info.alternatives = new_alts;
                     }
                 },
-                .tag, .opaque_type, .tuple, .guard => {},
+                .tag, .opaque_type, .tuple => {},
             }
 
             const arity = if (merged_union_info.alternatives.len > 0)
@@ -3745,7 +3831,6 @@ fn usefulEnter(
             // Use field-name-based lookup for records, positional for everything else
             const specialized_types = switch (merged_union_info.render_as) {
                 .record => |record| try column_types.specializeByRecordPattern(allocator, record),
-                .guard => try column_types.specializeByGuard(allocator),
                 .tag, .opaque_type, .tuple => try column_types.specializeByConstructor(allocator, kc.tag_id, kc.args.len),
             };
 
@@ -3755,7 +3840,7 @@ fn usefulEnter(
                     const row = try allocator.alloc(UnresolvedPattern, arity + rest.len);
                     const current_fields = switch (kc.union_info.render_as) {
                         .record => |record| record.names,
-                        .tag, .opaque_type, .tuple, .guard => &[_]Ident.Idx{},
+                        .tag, .opaque_type, .tuple => &[_]Ident.Idx{},
                     };
 
                     // Map current pattern's args to merged field positions
@@ -3775,7 +3860,7 @@ fn usefulEnter(
                     @memcpy(row[arity..], rest);
                     break :blk row;
                 },
-                .tag, .opaque_type, .tuple, .guard => try concatRow(allocator, kc.args, rest),
+                .tag, .opaque_type, .tuple => try concatRow(allocator, kc.args, rest),
             };
 
             return .{ .call = .{ .matrix = specialized, .row = extended_row, .column_types = specialized_types, .close_open_extension = false } };
@@ -3793,13 +3878,7 @@ fn usefulEnter(
                 },
 
                 .ctors => |ctor_info| {
-                    // Optimization: For flex extensions, wildcards are always useful.
-                    // See comment in isUseful for detailed explanation.
-                    if (ctor_info.union_info.has_flex_extension and !close_open_extension) {
-                        return .{ .done = true };
-                    }
-
-                    const num_found = ctor_info.found.len;
+                    const num_found = ctor_info.found_set.count();
                     const num_alts = ctor_info.union_info.alternatives.len;
 
                     if (num_found < num_alts) {
@@ -3815,39 +3894,26 @@ fn usefulEnter(
                                     if (is_open_synthetic) continue;
                                 }
 
-                                // This constructor is missing - check if it's inhabited
-                                const arg_types = try getCtorArgTypes(type_store, builtin_idents, first_col_type, alt.tag_id);
-                                var ctor_uninhabited = false;
-                                for (0..arg_types.len()) |offset| {
-                                    const arg_type = arg_types.get(type_store, offset);
-                                    if (!try isTypeInhabited(type_store, builtin_idents, arg_type)) {
-                                        ctor_uninhabited = true;
-                                        break;
-                                    }
-                                }
-                                if (!ctor_uninhabited) {
+                                if (try alt.inhabited(ctor_info.union_info, column_types)) {
                                     any_missing_inhabited = true;
                                     break;
                                 }
                             }
                         }
 
-                        if (!any_missing_inhabited) {
-                            // All missing constructors are uninhabited - wildcard is not useful
-                            return .{ .done = false };
+                        if (any_missing_inhabited) {
+                            const specialized = try specializeByAnythingSketched(allocator, existing_matrix);
+                            const rest_types = column_types.dropFirst();
+                            return .{ .call = .{ .matrix = specialized, .row = rest, .column_types = rest_types, .close_open_extension = false } };
                         }
-
-                        const specialized = try specializeByAnythingSketched(allocator, existing_matrix);
-                        const rest_types = column_types.dropFirst();
-                        return .{ .call = .{ .matrix = specialized, .row = rest, .column_types = rest_types, .close_open_extension = false } };
                     }
 
-                    // All constructors covered - check each one
+                    // Every possible constructor was named. Its payload can
+                    // still contain values none of those rows covered.
                     try frames.append(allocator, .{
-                        .matrix = existing_matrix,
+                        .matrix = if (ctor_info.union_info.render_as == .tag) try existing_matrix.indexTags() else existing_matrix,
                         .rest = rest,
                         .column_types = column_types,
-                        .first_col_type = first_col_type,
                         .kind = .{ .ctors = .{ .union_info = ctor_info.union_info, .tag_ids = ctor_info.tag_ids } },
                     });
                     return .pushed;
@@ -3864,7 +3930,6 @@ fn usefulEnter(
                         .matrix = existing_matrix,
                         .rest = rest,
                         .column_types = column_types,
-                        .first_col_type = first_col_type,
                         .kind = .{ .lists = .{ .arities = ctors_to_check, .elem_type = elem_type, .elem_inhabited = elem_inhabited } },
                     });
                     return .pushed;
@@ -3951,7 +4016,6 @@ fn usefulEnter(
                         .matrix = existing_matrix,
                         .rest = rest,
                         .column_types = column_types,
-                        .first_col_type = first_col_type,
                         .kind = .{ .slice = .{ .arities = check_arities, .elements = l.elements, .arity = l.arity, .slice = s, .elem_type = elem_type } },
                     });
                     return .pushed;
@@ -3987,6 +4051,7 @@ pub fn checkRedundancySketched(
     var non_redundant: std.ArrayList([]const UnresolvedPattern) = .empty;
     var redundant_rows: std.ArrayList(UselessRow) = .empty;
     var unmatchable_rows: std.ArrayList(UselessRow) = .empty;
+    var partition: ?TagPartition = null;
 
     for (rows) |row| {
         // First check if the pattern is on an uninhabited type (unmatchable)
@@ -4004,14 +4069,21 @@ pub fn checkRedundancySketched(
             continue;
         }
 
-        // Pattern is on an inhabited type - check if it's useful (not redundant)
-        // Rows with guards are always considered useful (guard might fail at runtime)
-        const matrix = SketchedMatrix.init(allocator, non_redundant.items);
-        const is_useful = row.guard == .has_guard or
-            try isUsefulSketched(allocator, type_store, builtin_idents, matrix, row.patterns, column_types, close_open_extension);
+        // A guarded arm can itself be unreachable but cannot establish
+        // coverage for a later arm, because the guard can fail.
+        var matrix = SketchedMatrix.init(allocator, non_redundant.items);
+        if (partition == null and row.patterns.len != 0 and row.patterns[0] == .ctor) {
+            partition = .{};
+            for (non_redundant.items, 0..) |prior, i| try partition.?.add(allocator, prior, i);
+        }
+        if (partition) |*index| matrix.tag_partition = index;
+        const is_useful = try isUsefulSketched(allocator, type_store, builtin_idents, matrix, row.patterns, column_types, close_open_extension);
 
         if (is_useful) {
-            try non_redundant.append(allocator, row.patterns);
+            if (row.guard == .no_guard) {
+                if (partition) |*index| try index.add(allocator, row.patterns, non_redundant.items.len);
+                try non_redundant.append(allocator, row.patterns);
+            }
         } else {
             try redundant_rows.append(allocator, .{ .branch_index = row.branch_index, .pattern = row.pattern });
         }
@@ -4043,8 +4115,13 @@ pub const CheckResult = struct {
     unmatchable_rows: []const UselessRow,
     /// Flex ext vars to close via unification with empty_tag_union.
     /// These are tag union positions where all constructors were exhaustively
-    /// covered without wildcards.
+    /// covered without wildcards, or whose open alternative some row misses.
     ext_vars_to_close: []const Var,
+    /// For each of `ext_vars_to_close`, at the same index: the row that
+    /// misses the tail's open alternative, when that is why the match closes
+    /// it (no branch covers that row with another tag in the tail's place).
+    /// Diagnostic-only, like `missing_patterns`.
+    uncovered_open_rows: []const ?Pattern,
 };
 
 /// Perform full exhaustiveness and redundancy checking on a match expression.
@@ -4067,12 +4144,15 @@ pub fn checkMatch(
     source_store: *types.Store,
     module_env: *const Can.ModuleEnv,
     node_store: *const NodeStore,
-    builtin_idents: BuiltinIdents,
+    input_idents: BuiltinIdents,
     branches_span: CIR.Expr.Match.Branch.Span,
     scrutinee_type: Var,
     overall_region: Region,
     scrutinee_constructed_tags: ?[]const Ident.Idx,
 ) PatternResolveError!CheckResult {
+    var families: TagFamilies = .empty;
+    var builtin_idents = input_idents;
+    builtin_idents.tag_families = &families;
     const type_store = builtin_idents.open_cache.reader(source_store);
     defer builtin_idents.open_cache.finishRead();
     // Every allocation, results included, lives in the caller's arena.
@@ -4109,9 +4189,14 @@ pub fn checkMatch(
     );
 
     // Phase 3: Check exhaustiveness on non-redundant patterns
+    return finishCoverage(arena_alloc, type_store, builtin_idents, column_types, redundancy, scrutinee_constructed_tags);
+}
+
+fn finishCoverage(arena_alloc: Allocator, type_store: *TypeStore, builtin_idents: BuiltinIdents, column_types: ColumnTypes, redundancy: RedundancyResultSketched, scrutinee_constructed_tags: ?[]const Ident.Idx) PatternResolveError!CheckResult {
     const sketched_matrix = SketchedMatrix.init(arena_alloc, redundancy.non_redundant_rows);
     var ext_vars_to_close: std.ArrayList(Var) = .empty;
     var ext_vars_to_keep_open: std.ArrayList(Var) = .empty;
+    var uncovered_rows: collections.DenseMapUnmanaged(Var, Pattern) = .empty;
     const missing = try checkExhaustiveSketched(
         arena_alloc,
         type_store,
@@ -4120,28 +4205,11 @@ pub fn checkMatch(
         column_types,
         &ext_vars_to_close,
         &ext_vars_to_keep_open,
+        &uncovered_rows,
         scrutinee_constructed_tags,
     );
 
-    // Filter: remove any ext vars that should be kept open.
-    // This handles cases where a specialized branch (e.g., one match arm) sees
-    // all tags without wildcards, but a different branch has wildcards for the
-    // same type position—meaning the union should stay open.
-    var filtered_close: std.ArrayList(Var) = .empty;
-    for (ext_vars_to_close.items) |close_var| {
-        var dominated = false;
-        for (ext_vars_to_keep_open.items) |keep_var| {
-            if (@backingInt(close_var) == @backingInt(keep_var)) {
-                dominated = true;
-                break;
-            }
-        }
-        if (!dominated) {
-            try filtered_close.append(arena_alloc, close_var);
-        }
-    }
-
-    exportBlockers(type_store, &filtered_close);
+    const uncovered_open_rows = try exportClosedTails(arena_alloc, type_store, &ext_vars_to_close, &uncovered_rows);
     const missing_patterns = try singleColumnMissingPatterns(arena_alloc, missing);
     for (missing_patterns) |*pattern| try pattern.detachAnalysisTypes(arena_alloc);
     return .{
@@ -4149,7 +4217,8 @@ pub fn checkMatch(
         .missing_patterns = missing_patterns,
         .redundant_rows = redundancy.redundant_rows,
         .unmatchable_rows = redundancy.unmatchable_rows,
-        .ext_vars_to_close = filtered_close.items,
+        .ext_vars_to_close = ext_vars_to_close.items,
+        .uncovered_open_rows = uncovered_open_rows,
     };
 }
 
@@ -4202,57 +4271,23 @@ pub fn checkDestructure(
         scrutinee_constructed_tags != null,
     );
 
-    const sketched_matrix = SketchedMatrix.init(arena_alloc, redundancy.non_redundant_rows);
-    var ext_vars_to_close: std.ArrayList(Var) = .empty;
-    var ext_vars_to_keep_open: std.ArrayList(Var) = .empty;
-    const missing = try checkExhaustiveSketched(
-        arena_alloc,
-        type_store,
-        builtin_idents,
-        sketched_matrix,
-        column_types,
-        &ext_vars_to_close,
-        &ext_vars_to_keep_open,
-        scrutinee_constructed_tags,
-    );
-
-    var filtered_close: std.ArrayList(Var) = .empty;
-    for (ext_vars_to_close.items) |close_var| {
-        var dominated = false;
-        for (ext_vars_to_keep_open.items) |keep_var| {
-            if (@backingInt(close_var) == @backingInt(keep_var)) {
-                dominated = true;
-                break;
-            }
-        }
-        if (!dominated) {
-            try filtered_close.append(arena_alloc, close_var);
-        }
-    }
-
-    exportBlockers(type_store, &filtered_close);
-    const missing_patterns = try singleColumnMissingPatterns(arena_alloc, missing);
-    for (missing_patterns) |*pattern| try pattern.detachAnalysisTypes(arena_alloc);
-    return .{
-        .is_exhaustive = missing.len == 0,
-        .missing_patterns = missing_patterns,
-        .redundant_rows = redundancy.redundant_rows,
-        .unmatchable_rows = redundancy.unmatchable_rows,
-        .ext_vars_to_close = filtered_close.items,
-    };
+    return finishCoverage(arena_alloc, type_store, builtin_idents, column_types, redundancy, scrutinee_constructed_tags);
 }
 
 /// Format a pattern for display in error messages.
 const ByteList = std.array_list.Managed(u8);
 const ByteListRange = problem.ExtraStringIdx;
 
-/// Format a pattern as a string, into the provided buffer
-/// Returns a rank of the inserted text
+/// Format a pattern as a string, into the provided buffer, and return the
+/// range of the inserted text. An open union's synthetic alternative (the
+/// tags the union's patterns do not name) is written as `open_alternative`:
+/// `_` the way a branch would cover it, or a placeholder a report explains.
 pub fn formatPattern(
     buf: *ByteList,
     ident_store: *const Ident.Store,
     string_store: *const StringLiteral.Store,
     pattern: Pattern,
+    open_alternative: []const u8,
 ) error{OutOfMemory}!ByteListRange {
     const start = buf.items.len;
 
@@ -4263,7 +4298,7 @@ pub fn formatPattern(
     var scratch = try ByteList.initCapacity(buf.allocator, 400);
     defer scratch.deinit();
 
-    formatPatternInto(&writer_alloc.writer, ident_store, string_store, &scratch, pattern) catch return error.OutOfMemory;
+    formatPatternInto(&writer_alloc.writer, ident_store, string_store, &scratch, pattern, open_alternative) catch return error.OutOfMemory;
 
     unmanaged = writer_alloc.toArrayList();
     buf.* = unmanaged.toManaged(buf.allocator);
@@ -4284,6 +4319,7 @@ fn formatPatternInto(
     string_store: *const StringLiteral.Store,
     scratch: *ByteList,
     pattern: Pattern,
+    open_alternative: []const u8,
 ) error{ OutOfMemory, WriteFailed }!void {
     const gpa = scratch.allocator;
     var pending: std.ArrayList(FormatPatternItem) = .empty;
@@ -4294,7 +4330,7 @@ fn formatPatternInto(
             .text => |text| try writer.writeAll(text),
             .pattern => |next| {
                 const start = pending.items.len;
-                try formatPatternNode(writer, ident_store, string_store, scratch, next, &pending);
+                try formatPatternNode(writer, ident_store, string_store, scratch, next, open_alternative, &pending);
                 std.mem.reverse(FormatPatternItem, pending.items[start..]);
             },
         }
@@ -4313,6 +4349,7 @@ fn formatPatternNode(
     string_store: *const StringLiteral.Store,
     scratch: *ByteList,
     pattern: Pattern,
+    open_alternative: []const u8,
     pending: *std.ArrayList(FormatPatternItem),
 ) error{ OutOfMemory, WriteFailed }!void {
     const gpa = scratch.allocator;
@@ -4357,8 +4394,8 @@ fn formatPatternNode(
                     switch (alt.name) {
                         .tag => |t| {
                             if (t.eql(Ident.Idx.NONE)) {
-                                // This is the #Open synthetic tag - show as wildcard
-                                try writer.writeAll("_");
+                                // This is the #Open synthetic tag.
+                                try writer.writeAll(open_alternative);
                                 return;
                             }
                             try writer.writeAll(ident_store.getText(t));
@@ -4395,13 +4432,6 @@ fn formatPatternNode(
                         try pending.append(gpa, .{ .pattern = arg });
                     }
                     try pending.append(gpa, .{ .text = ")" });
-                },
-
-                .guard => {
-                    // Report the unguarded pattern that covers this case.
-                    if (c.args.len >= 2) {
-                        try pending.append(gpa, .{ .pattern = c.args[1] });
-                    }
                 },
 
                 .opaque_type => {
@@ -4467,7 +4497,7 @@ fn resultAllocationFailureCase(gpa: Allocator) (Allocator.Error || Ident.Error |
     defer arena.deinit();
     const arena_alloc = arena.allocator();
     const args = try arena_alloc.dupe(Pattern, &.{.{ .anything = vars[0] }});
-    const alternatives = [_]CtorInfo{.{ .name = .{ .tag = name }, .tag_id = .only, .arity = 1 }};
+    const alternatives = [_]CtorInfo{.{ .name = .{ .tag = name }, .tag_id = .only, .arity = 1, .tag_args = .none }};
     const missing = try arena_alloc.dupe(Pattern, &.{.{ .ctor = .{
         .union_info = .{
             .alternatives = try arena_alloc.dupe(CtorInfo, &alternatives),
@@ -4483,6 +4513,7 @@ fn resultAllocationFailureCase(gpa: Allocator) (Allocator.Error || Ident.Error |
         .redundant_rows = try arena_alloc.dupe(UselessRow, &.{.{ .branch_index = 1, .pattern = @fromBackingInt(1) }}),
         .unmatchable_rows = try arena_alloc.dupe(UselessRow, &.{.{ .branch_index = 2, .pattern = @fromBackingInt(2) }}),
         .ext_vars_to_close = try arena_alloc.dupe(Var, &vars),
+        .uncovered_open_rows = try arena_alloc.dupe(?Pattern, &.{null}),
     };
     try std.testing.expectEqual(@as(?Var, null), result.missing_patterns[0].ctor.args[0].anything);
     try std.testing.expectEqual(@as(usize, 0), result.missing_patterns[0].ctor.union_info.render_as.record.types.len);
