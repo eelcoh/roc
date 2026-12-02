@@ -55,6 +55,7 @@ pub const BuiltinFn = enum {
     str_count_utf8_bytes,
     str_get_utf8_byte_unsafe,
     str_substring_unsafe,
+    str_find_delimiter,
     str_split_first,
     str_split_last,
     str_drop_prefix_caseless_ascii,
@@ -237,6 +238,7 @@ pub const BuiltinFn = enum {
     u32_mod_by,
     i64_mod_by,
     u64_mod_by,
+    erased_capture_take,
 
     const symbol_names = blk: {
         var result: [@typeInfo(BuiltinFn).@"enum".field_names.len][:0]const u8 = undefined;
@@ -317,6 +319,7 @@ pub const BuiltinFn = enum {
             .erased_callable_incref,
             .erased_callable_incref_single_thread,
             .erased_callable_repack,
+            .erased_capture_take,
             .native_callable_call,
             .native_callable_defer,
             .native_callable_drive,
@@ -377,6 +380,7 @@ pub const BuiltinFn = enum {
             .str_equal_static_small,
             .str_escape_and_quote,
             .str_get_utf8_byte_unsafe,
+            .str_find_delimiter,
             .str_split_first,
             .str_split_last,
             .str_from_utf8,

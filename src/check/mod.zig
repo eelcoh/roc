@@ -121,6 +121,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/recursive_alias_test.zig"));
     std.testing.refAllDecls(@import("test/generalize_redirect_test.zig"));
     std.testing.refAllDecls(@import("test/row_union_normalization_test.zig"));
+    std.testing.refAllDecls(@import("test/wide_row_growth_test.zig"));
     std.testing.refAllDecls(@import("test/exhaustiveness_test.zig"));
     std.testing.refAllDecls(@import("test/type_view_test.zig"));
     std.testing.refAllDecls(@import("test/issue_9705_test.zig"));
@@ -132,7 +133,6 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_10093_test.zig"));
     std.testing.refAllDecls(@import("test/generalization_nesting_limit_test.zig"));
     std.testing.refAllDecls(@import("test/repros_test.zig"));
-    std.testing.refAllDecls(@import("effect_solver.zig"));
     std.testing.refAllDecls(@import("test/typed_cir_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10338_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10690_test.zig"));
@@ -157,6 +157,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/closed_operator_test.zig"));
     std.testing.refAllDecls(@import("test/closed_method_call_test.zig"));
     std.testing.refAllDecls(@import("test/deferred_literal_test.zig"));
+    std.testing.refAllDecls(@import("test/literal_typing_rule_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11245_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11587_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11621_test.zig"));
@@ -177,6 +178,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_11948_test.zig"));
     std.testing.refAllDecls(@import("test/rejected_relation_owner_test.zig"));
     std.testing.refAllDecls(@import("test/erroneous_source_binder_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13342_test.zig"));
     std.testing.refAllDecls(@import("test/deferred_rejection_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12016_test.zig"));
     std.testing.refAllDecls(@import("test/value_binding_generalization_test.zig"));
@@ -246,6 +248,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13105_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13113_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13197_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13363_test.zig"));
 
     // Cross-module monomorphization tests
     std.testing.refAllDecls(@import("test/cross_module_mono_test.zig"));

@@ -250,7 +250,7 @@ fn verifyNoCaptureFreePacks(store: *const LirStore) void {
     if (builtin.mode != .debug) return;
     for (store.getCFStmts()) |stmt| {
         if (stmt != .assign_packed_erased_fn) continue;
-        if (store.stmtRow(stmt.assign_packed_erased_fn.data).capture == null) {
+        if (store.stmtRow(stmt.assign_packed_erased_fn.data).capture == .none) {
             Common.invariant("a capture-free erased callable was packed at runtime instead of read from static data");
         }
     }
@@ -393,16 +393,13 @@ const FnSpecContext = struct {
         std.hash.autoHash(&hasher, spec.captures.start);
         std.hash.autoHash(&hasher, spec.captures.len);
         std.hash.autoHash(&hasher, @backingInt(spec.captures.env));
-        if (spec.capture_ty.get()) |capture_ty| {
-            std.hash.autoHash(&hasher, @backingInt(capture_ty));
-        } else {
-            std.hash.autoHash(&hasher, @as(u32, std.math.maxInt(u32)));
-        }
+        std.hash.autoHash(&hasher, @backingInt(spec.capture_ty));
         switch (spec.return_reuse) {
             .none => std.hash.autoHash(&hasher, @as(u8, 0)),
             .erased_callable => |capture_ty| {
                 std.hash.autoHash(&hasher, @as(u8, 1));
-                std.hash.autoHash(&hasher, if (capture_ty) |ty| @backingInt(ty) else std.math.maxInt(u32));
+                std.hash.autoHash(&hasher, capture_ty != null);
+                if (capture_ty) |ty| std.hash.autoHash(&hasher, @backingInt(ty));
             },
         }
         return hasher.final();
@@ -592,8 +589,8 @@ fn DenseChainMap(comptime Key: type, comptime primary: []const u8, comptime V: t
     return struct {
         const Self = @This();
         const Primary = @FieldType(Key, primary);
-        const end: u32 = std.math.maxInt(u32);
-        const Node = struct { key: Key, value: V, next: u32 };
+        /// The node after this one in its chain, absent at the chain's end.
+        const Node = struct { key: Key, value: V, next: collections.OptionalU32 };
 
         heads: collections.DenseMap(Primary, u32),
         nodes: std.ArrayList(Node) = .empty,
@@ -613,11 +610,11 @@ fn DenseChainMap(comptime Key: type, comptime primary: []const u8, comptime V: t
         }
 
         fn find(self: *const Self, key: Key) ?u32 {
-            var index = self.heads.get(@field(key, primary)) orelse return null;
-            while (index != end) {
+            var link: collections.OptionalU32 = .some(self.heads.get(@field(key, primary)) orelse return null);
+            while (link.get()) |index| {
                 const node = self.nodes.items[index];
                 if (std.meta.eql(node.key, key)) return index;
-                index = node.next;
+                link = node.next;
             }
             return null;
         }
@@ -636,14 +633,15 @@ fn DenseChainMap(comptime Key: type, comptime primary: []const u8, comptime V: t
                 self.nodes.items[index].value = value;
                 return;
             }
-            if (self.nodes.items.len >= end) return error.OutOfMemory;
+            // A later entry's `next` stores this index plus one.
+            if (std.math.cast(u32, self.nodes.items.len + 1) == null) return error.OutOfMemory;
             try self.nodes.ensureUnusedCapacity(self.heads.allocator, 1);
             const head = try self.heads.getOrPut(@field(key, primary));
             const index: u32 = @intCast(self.nodes.items.len);
             self.nodes.appendAssumeCapacity(.{
                 .key = key,
                 .value = value,
-                .next = if (head.found_existing) head.value_ptr.* else end,
+                .next = if (head.found_existing) .some(head.value_ptr.*) else .none,
             });
             head.value_ptr.* = index;
         }
@@ -1022,9 +1020,13 @@ const Lowerer = struct {
     /// Persistent scratch is indexed by executor lane, whose callbacks are
     /// exclusive. Escaping body shards never borrow storage from these entries.
     worker_workspaces: []?FnBodyWorkspace,
+    /// Immutable lifted backing extents remain alive for the entire lowering.
+    /// File imports with the same digest already share one such extent.
+    literal_backings: std.AutoHashMapUnmanaged(BackingExtent, base.StringLiteral.Idx) = .empty,
 
     aggregate_bindings: ?*AggregateBindings = null,
 
+    const BackingExtent = struct { address: usize, len: usize };
     const ProcLocalSet = collections.DenseMap(LIR.LocalId, void);
 
     /// Scratch one lowering lane reuses across the procedures and
@@ -1419,6 +1421,9 @@ const Lowerer = struct {
     }
 
     fn packedListLiteral(self: *Lowerer, literal: Mono.PackedListLiteral, element: layout.Idx) Common.LowerError!LIR.ListLiteral {
+        if (literal.element == .u8 and element == .u8) {
+            return .{ .bytes = try self.lirStrLiteral(literal.literal), .len = literal.len };
+        }
         const source = self.stringLiteral(literal.literal);
         const key = PackedLiteralKey{
             .shared_backing = if (source.shared != null) source.backing.ptr else null,
@@ -1477,6 +1482,7 @@ const Lowerer = struct {
 
     fn deinitLoweringState(self: *Lowerer) void {
         self.deinitWorkerWorkspaces();
+        self.literal_backings.deinit(self.allocator);
         self.prepared_worker_types.deinit();
         self.prepared_worker_fns.deinit();
         self.worker_discovered_fns.deinit(self.allocator);
@@ -1584,7 +1590,7 @@ const Lowerer = struct {
         for (self.fn_entries.items, self.fn_reachable.items, 0..) |entry, is_reached, index| {
             if (!is_reached) continue;
             const proc = entry.proc.get() orelse Common.invariant("reachable function had no procedure");
-            if (self.result.store.getProcSpec(proc).code_key != null) continue;
+            if (self.result.store.getProcSpecImmediate(proc).code_key != null) continue;
             app_callees.clearRetainingCapacity();
             try self.solved.lifted.appCalleesReachedBy(self.fn_specs.items[index].source, &app_callees, self.allocator);
             for (app_callees.items) |callee| stable_sources[@backingInt(callee)] = true;
@@ -2667,14 +2673,16 @@ const Lowerer = struct {
                 .return_ => |ret| try self.add(.{ .expr = ret.value }),
                 .expect_err => |expect_err| try self.add(.{ .expr = expect_err.msg }),
                 .literal_rejected => |rejected| try self.add(.{ .expr = rejected.msg }),
+                .str_lit => |literal| _ = try l.lirStrLiteral(literal),
+                .bytes_lit => |literal| if (literal.element == .u8) {
+                    _ = try l.lirStrLiteral(literal.literal);
+                },
                 .unit,
                 .@"unreachable",
                 .int_lit,
                 .frac_f32_lit,
                 .frac_f64_lit,
                 .dec_lit,
-                .str_lit,
-                .bytes_lit,
                 .uninitialized,
                 .crash,
                 .checked_error,
@@ -2797,10 +2805,15 @@ const Lowerer = struct {
                     try self.add(.{ .pattern = pattern });
                 },
                 .nominal => |inner| try self.add(.{ .pattern = inner }),
-                .str_pattern => |pattern| for (view.strPatternStepSpan(pattern.steps)) |step| {
-                    if (step.capture.get()) |capture| try self.add(.{ .pattern = capture });
+                .str_pattern => |pattern| {
+                    _ = try self.lowerer.lirStrLiteral(pattern.prefix);
+                    for (view.strPatternStepSpan(pattern.steps)) |step| {
+                        _ = try self.lowerer.lirStrLiteral(step.delimiter);
+                        if (step.capture.get()) |capture| try self.add(.{ .pattern = capture });
+                    }
                 },
-                .wildcard, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit => {},
+                .str_lit => |literal| _ = try self.lowerer.lirStrLiteral(literal),
+                .wildcard, .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit => {},
             }
         }
     };
@@ -3825,14 +3838,14 @@ const Lowerer = struct {
     }
 
     /// Cursor states of a type lowering.
-    const TypeVarCursor = struct {
-        const start = 0;
-        const callable = 1;
-        const children = 2;
+    const TypeVarCursor = enum(u8) {
+        start,
+        callable,
+        children,
         /// A record field's value type, after its type.
-        const field_value = 3;
-        const named_backing = 4;
-        const named_declared_order = 5;
+        field_value,
+        named_backing,
+        named_declared_order,
     };
 
     fn finishTypeVar(self: *Lowerer, task: *TypeVarTask, content: Type.Content) Common.LowerError!TypeStep {
@@ -3841,7 +3854,7 @@ const Lowerer = struct {
     }
 
     fn stepTypeVar(self: *Lowerer, frame: *TypeFrame, task: *TypeVarTask, input: ?TypeResult) Common.LowerError!TypeStep {
-        switch (frame.cursor) {
+        switch (@as(TypeVarCursor, @fromBackingInt(frame.cursor))) {
             TypeVarCursor.start => {
                 task.root = self.resolveRef(task.var_id);
                 const root = task.root;
@@ -3857,7 +3870,7 @@ const Lowerer = struct {
                         try self.callable_source_fn_map.put(task.reserved, root);
                         const callable = self.resolveRef(.{ .ty = func.callable, .env = root.env });
                         const callable_content = self.solved.types.get(callable.ty);
-                        frame.cursor = TypeVarCursor.callable;
+                        frame.cursor = @backingInt(TypeVarCursor.callable);
                         if (callable_content == .lambda_set) {
                             return .{ .call = .{ .members = .{ .members = callable_content.lambda_set, .env = callable.env, .abi = .finite, .solved_fn_ty = root } } };
                         } else if (callable_content == .erased) {
@@ -3872,15 +3885,15 @@ const Lowerer = struct {
                     .zst => return try self.finishTypeVar(task, .zst),
                     .hole => return try self.finishTypeVar(task, .hole),
                     .erased => |erased| {
-                        frame.cursor = TypeVarCursor.callable;
+                        frame.cursor = @backingInt(TypeVarCursor.callable);
                         const abi_fn: ?Ref = if (erased.abi_fn) |abi_fn| .{ .ty = abi_fn, .env = root.env } else null;
                         return .{ .call = .{ .members = .{ .members = erased.members, .env = root.env, .abi = .erased, .solved_fn_ty = abi_fn } } };
                     },
                     .lambda_set => |members| {
-                        frame.cursor = TypeVarCursor.callable;
+                        frame.cursor = @backingInt(TypeVarCursor.callable);
                         return .{ .call = .{ .members = .{ .members = members, .env = root.env, .abi = .finite, .solved_fn_ty = null } } };
                     },
-                    .list, .box, .tuple, .record, .tag_union, .named => frame.cursor = TypeVarCursor.children,
+                    .list, .box, .tuple, .record, .tag_union, .named => frame.cursor = @backingInt(TypeVarCursor.children),
                 }
             },
             TypeVarCursor.callable => {
@@ -3915,12 +3928,12 @@ const Lowerer = struct {
                     .default = field.default,
                 });
                 frame.index += 1;
-                frame.cursor = TypeVarCursor.children;
+                frame.cursor = @backingInt(TypeVarCursor.children);
             },
             TypeVarCursor.named_backing => {
                 task.backing = input.?.ty;
                 const named = self.solved.types.get(task.root.ty).named;
-                frame.cursor = TypeVarCursor.named_declared_order;
+                frame.cursor = @backingInt(TypeVarCursor.named_declared_order);
                 return .{ .call = .{ .declared_order = .{ .span = named.declared_order, .env = task.root.env } } };
             },
             TypeVarCursor.named_declared_order => {
@@ -3939,7 +3952,6 @@ const Lowerer = struct {
                     .declared_order = input.?.span,
                 } });
             },
-            TypeVarCursor.named_declared_order + 1...std.math.maxInt(u8) => unreachable, // frame.cursor is only ever set to a TypeVarCursor constant
         }
         return try self.nextTypeChild(frame, task);
     }
@@ -3952,7 +3964,7 @@ const Lowerer = struct {
                 const field = self.solved_types.fieldSpan(fields)[frame.index];
                 if (field.value_ty.get() != null) {
                     task.field_ty = lowered;
-                    frame.cursor = TypeVarCursor.field_value;
+                    frame.cursor = @backingInt(TypeVarCursor.field_value);
                     return;
                 }
                 try task.fields.append(self.allocator, .{
@@ -4005,7 +4017,7 @@ const Lowerer = struct {
     fn nextTypeChild(self: *Lowerer, frame: *TypeFrame, task: *TypeVarTask) Common.LowerError!TypeStep {
         const content = self.solved.types.get(task.root.ty);
         const env = task.root.env;
-        if (frame.cursor == TypeVarCursor.field_value) {
+        if (frame.cursor == @backingInt(TypeVarCursor.field_value)) {
             const field = self.solved_types.fieldSpan(content.record)[frame.index];
             return typeVarStep(field.value_ty.get().?, env);
         }
@@ -4053,10 +4065,10 @@ const Lowerer = struct {
                 if (task.tys.items.len < args.len) return typeVarStep(args[task.tys.items.len], env);
                 task.args = try self.types.addSpan(task.tys.items);
                 if (named.backing.get()) |backing| {
-                    frame.cursor = TypeVarCursor.named_backing;
+                    frame.cursor = @backingInt(TypeVarCursor.named_backing);
                     return typeVarStep(backing.ty, env);
                 }
-                frame.cursor = TypeVarCursor.named_declared_order;
+                frame.cursor = @backingInt(TypeVarCursor.named_declared_order);
                 return .{ .call = .{ .declared_order = .{ .span = named.declared_order, .env = env } } };
             },
             .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // cursor start returns for every content without children
@@ -4232,7 +4244,14 @@ const Lowerer = struct {
     fn lirStrLiteral(self: *Lowerer, id: Lifted.StringLiteralId) Common.LowerError!LIR.StrLiteral {
         if (self.worker_callback and self.parallel_metrics != null) self.worker_features.literal = true;
         const str_lit = self.stringLiteral(id);
-        return try self.result.store.insertStringView(str_lit.backing, str_lit.offset, str_lit.len);
+        const key: BackingExtent = .{ .address = @intFromPtr(str_lit.backing.ptr), .len = str_lit.backing.len };
+        const backing = self.literal_backings.get(key) orelse blk: {
+            if (self.worker_callback) Common.invariant("worker literal backing was not prepared");
+            const backing = try self.result.store.insertString(str_lit.backing);
+            try self.literal_backings.put(self.allocator, key, backing);
+            break :blk backing;
+        };
+        return .{ .backing = backing, .offset = str_lit.offset, .len = str_lit.len };
     }
 
     fn noteLocal(self: *Lowerer, local: LIR.LocalId) Common.LowerError!void {
@@ -4341,14 +4360,19 @@ const Lowerer = struct {
             try self.result.root_metadata.append(self.allocator, metadata);
             if (root.request.abi == .compile_time) {
                 const ret_layout = try self.layoutOfType(entry.ret);
+                const stored_ty = try self.declaredRootType(entry.ret, self.solved.lifted.getFn(self.solved.lifted.rootsView()[root.request_index].fn_id).ret);
                 try self.result.const_roots.append(self.allocator, .{
                     .root_order = root.request.order,
                     .owner = root.owner,
                     .request = root.request,
                     .proc = proc,
                     .ret_layout = ret_layout,
-                    .ret_type = try self.constTypeOfType(try self.declaredRootType(entry.ret, self.solved.lifted.getFn(self.solved.lifted.rootsView()[root.request_index].fn_id).ret)),
+                    .ret_type = try self.constTypeOfType(stored_ty),
                     .plan = try self.constPlanOfType(entry.ret),
+                    .stored = if (stored_ty == entry.ret) null else .{
+                        .ret_layout = try self.layoutOfType(stored_ty),
+                        .plan = try self.constPlanOfType(stored_ty),
+                    },
                     .value_slot = if (completed_values.get(root.request_index)) |value_root|
                         try self.comptimeValueSlot(value_root, entry.ret, ret_layout)
                     else
@@ -5371,15 +5395,15 @@ const Lowerer = struct {
     };
 
     /// Cursor states of a const type build.
-    const ConstTypeCursor = struct {
-        const start = 0;
-        const components = 1;
+    const ConstTypeCursor = enum(u8) {
+        start,
+        components,
         /// A record field's value type, after its type.
-        const field_value = 2;
+        field_value,
         /// A named type's backing, after its args and declared order.
-        const named_backing = 3;
+        named_backing,
         /// A callable's return type, after its args.
-        const callable_ret = 4;
+        callable_ret,
     };
 
     fn constTypeStep(ty: Type.TypeId) ConstStep {
@@ -5402,13 +5426,13 @@ const Lowerer = struct {
     fn stepConstType(self: *Lowerer, task: *ConstTypeTask, input: ?ConstResult) Common.LowerError!ConstStep {
         const allocator = self.allocator;
         const content = self.types.get(task.ty);
-        switch (task.cursor) {
+        switch (@as(ConstTypeCursor, @fromBackingInt(task.cursor))) {
             ConstTypeCursor.start => {
                 if (self.const_type_map.get(task.ty)) |existing| return .{ .ret = .{ .ty = existing } };
                 const id = try self.result.const_types.reserve();
                 try self.const_type_map.put(task.ty, id);
                 task.reserved = id;
-                task.cursor = ConstTypeCursor.components;
+                task.cursor = @backingInt(ConstTypeCursor.components);
                 switch (content) {
                     .primitive => |primitive| return try self.finishConstType(task, .{ .primitive = constPrimitive(primitive) }),
                     .zst => return try self.finishConstType(task, .zst),
@@ -5437,7 +5461,7 @@ const Lowerer = struct {
                         const field = self.types.fieldAt(fields, task.index);
                         task.fields.items[task.index].ty = component;
                         if (field.value_ty.get()) |value_ty| {
-                            task.cursor = ConstTypeCursor.field_value;
+                            task.cursor = @backingInt(ConstTypeCursor.field_value);
                             return constTypeStep(value_ty);
                         }
                         task.fields.items[task.index].value_ty = .none;
@@ -5461,7 +5485,7 @@ const Lowerer = struct {
                 task.fields.items[task.index].value_ty = .some(input.?.get(.ty));
                 task.fields.items[task.index].default = .of(try self.constFieldDefault(field.default.get()));
                 task.index += 1;
-                task.cursor = ConstTypeCursor.components;
+                task.cursor = @backingInt(ConstTypeCursor.components);
             },
             ConstTypeCursor.named_backing => {
                 const named = content.named;
@@ -5487,7 +5511,6 @@ const Lowerer = struct {
                     .ret = input.?.get(.ty),
                 } });
             },
-            ConstTypeCursor.callable_ret + 1...std.math.maxInt(u8) => unreachable, // task.cursor is only ever set to a ConstTypeCursor constant
         }
 
         switch (content) {
@@ -5539,7 +5562,7 @@ const Lowerer = struct {
                 task.def = try self.constTypeDef(named.def);
                 task.args_span = try self.result.const_types.appendTypeSpan(task.args.items);
                 if (named.backing.get()) |backing| {
-                    task.cursor = ConstTypeCursor.named_backing;
+                    task.cursor = @backingInt(ConstTypeCursor.named_backing);
                     return constTypeStep(backing.ty);
                 }
                 return try self.finishConstType(task, .{ .named = .{
@@ -5560,7 +5583,7 @@ const Lowerer = struct {
                 const source_args = self.solved_types.span(func.args);
                 if (task.ids.items.len < source_args.len) return constTypeStep(try self.lowerType(.{ .ty = source_args[task.ids.items.len], .env = solved_fn.env }));
                 task.args_span = try self.result.const_types.appendTypeSpan(task.ids.items);
-                task.cursor = ConstTypeCursor.callable_ret;
+                task.cursor = @backingInt(ConstTypeCursor.callable_ret);
                 return constTypeStep(try self.lowerType(.{ .ty = func.ret, .env = solved_fn.env }));
             },
             .primitive, .zst, .hole, .list, .box, .capture_record, .erased_capture_ptr => unreachable, // cursor start returns for primitive, zst, and capture contents, rejects hole, and cursor components returns for list and box
@@ -5874,8 +5897,10 @@ const Lowerer = struct {
             .stored => {
                 // Frozen straight from the stored node its request names: no
                 // initializer builds it.
-                const stored_request = switch (self.solved.lifted.static_data_values.get(@backingInt(candidate.static_data))) {
-                    .stored => |stored| stored,
+                const module: check.CheckedModule.ModuleId, const node: check.CheckedModule.ConstNodeId = switch (self.solved.lifted.static_data_values.get(@backingInt(candidate.static_data))) {
+                    .stored => |stored| .{ check.CheckedModule.constModuleId(stored.const_locator), stored.node orelse Common.invariant("a stored list's static data request named no stored node") },
+                    .stored_root => |root| .{ root.module, root.node },
+                    .stored_image => |image| .{ image.module, image.node },
                     .inline_literal => Common.invariant("a stored list's static data request named a value-form expression"),
                 };
                 const result_id: LIR.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(self.result.static_data_values.items.len))));
@@ -5883,8 +5908,8 @@ const Lowerer = struct {
                     .initializer = .none,
                     .layout_idx = layout_idx,
                     .stored = .{
-                        .module = check.CheckedModule.constModuleId(stored_request.const_locator),
-                        .node = stored_request.node orelse Common.invariant("a stored list's static data request named no stored node"),
+                        .module = module,
+                        .node = node,
                         .plan = try self.constPlanOfType(ty),
                     },
                 });
@@ -7516,10 +7541,9 @@ const Lowerer = struct {
                 .next = next,
             } }, where.source()) },
             .str_lit => |literal| blk: {
-                const str_lit = self.stringLiteral(literal);
                 break :blk .{ .ret = try self.result.store.addCFStmt(.{ .assign_literal = .{
                     .target = target,
-                    .value = .{ .str_literal = try self.result.store.insertStringView(str_lit.backing, str_lit.offset, str_lit.len) },
+                    .value = .{ .str_literal = try self.lirStrLiteral(literal) },
                     .next = next,
                 } }, where.source()) };
             },
@@ -7671,6 +7695,12 @@ const Lowerer = struct {
     /// Immediate candidates touch no shared static-data inventory, so the
     /// same rule governs worker admission and actual expression lowering.
     fn staticDataCandidateIsImmediate(self: *Lowerer, candidate: Mono.StaticDataCandidate, layout_idx: layout.Idx) bool {
+        // A stored value is frozen from its store, whatever its layout: no
+        // expression builds it (design.md "Stored Images").
+        switch (candidate.value) {
+            .runtime => {},
+            .stored => return false,
+        }
         const candidate_layout = self.result.layouts.getLayout(layout_idx);
         return switch (candidate_layout.tag) {
             .scalar => candidate_layout.getScalar().tag != .str or !candidate.storage.needsTargetStorage(self.result.layouts.targetUsize()),
@@ -8334,12 +8364,12 @@ const Lowerer = struct {
             .target = target,
             .data = try self.result.store.addStmtRow(LIR.PackedErasedFnData, .{
                 .proc = try self.markReachableFn(fn_id),
-                .capture = capture,
-                .capture_layout = capture_layout,
+                .capture = .of(capture),
+                .capture_layout = .of(capture_layout),
                 .on_drop = self.erasedCallableOnDrop(capture_layout),
                 .on_copy = self.erasedCallableOnDrop(capture_layout).copyCallback(),
-                .frozen_capture_layout = try self.frozenCaptureLayout(capture_layout),
-                .reuse = reuse,
+                .frozen_capture_layout = .of(try self.frozenCaptureLayout(capture_layout)),
+                .reuse = .of(reuse),
             }),
             .next = next,
         } }, where.source());
@@ -8916,7 +8946,7 @@ const Lowerer = struct {
                 .closure = callee,
                 .args = try self.result.store.addLocalSpan(args.ids),
                 .arg_plan = try self.erasedCallArgsPlan(args.ids),
-                .reuse_source = callee,
+                .reuse_source = .some(callee),
                 .result_reuse = try self.erasedResultDemand(abi_ret_ty) == .single_slot,
             }),
             .next = after_call,
@@ -9223,7 +9253,7 @@ const Lowerer = struct {
                 .args = try self.result.store.addLocalSpan(lowered.ids),
                 .extra = try self.result.store.addOptionalStmtRow(LIR.LowLevelExtra, .{
                     .interchangeable = interchangeable,
-                    .map_output_elem = map_output_elem,
+                    .map_output_elem = .of(map_output_elem),
                 }),
                 .next = next,
             } }, where.source());
@@ -10850,7 +10880,7 @@ const Lowerer = struct {
         for (self.erased_call_owner_uses.items[start..]) |use| {
             const call = &self.result.store.getCFStmtPtr(use.stmt).assign_call_erased;
             var data = self.result.store.stmtRow(call.data);
-            data.reuse_source = self.resolveErasedOwner(use.closure) orelse use.closure;
+            data.reuse_source = .some(self.resolveErasedOwner(use.closure) orelse use.closure);
             call.data = try self.result.store.addStmtRow(LIR.ErasedCallData, data);
         }
         self.erased_call_owner_uses.shrinkRetainingCapacity(start);
@@ -11324,7 +11354,7 @@ const Lowerer = struct {
             }
         };
 
-        pub fn patKind(self: MatchTreeCtx, pat_id: Lifted.PatId) match_tree.PatKind {
+        pub fn patKind(self: *const MatchTreeCtx, pat_id: Lifted.PatId) match_tree.PatKind {
             return switch (self.l.pat(pat_id).data) {
                 .bind => .bind,
                 .wildcard => .wildcard,
@@ -11343,20 +11373,20 @@ const Lowerer = struct {
             };
         }
 
-        pub fn bindLocal(self: MatchTreeCtx, pat_id: Lifted.PatId) Lifted.LocalId {
+        pub fn bindLocal(self: *const MatchTreeCtx, pat_id: Lifted.PatId) Lifted.LocalId {
             return self.l.pat(pat_id).data.bind;
         }
 
-        pub fn asInfo(self: MatchTreeCtx, pat_id: Lifted.PatId) struct { pattern: Lifted.PatId, local: Lifted.LocalId } {
+        pub fn asInfo(self: *const MatchTreeCtx, pat_id: Lifted.PatId) struct { pattern: Lifted.PatId, local: Lifted.LocalId } {
             const info = self.l.pat(pat_id).data.as;
             return .{ .pattern = info.pattern, .local = info.local };
         }
 
-        pub fn recordDestructCount(self: MatchTreeCtx, pat_id: Lifted.PatId) u32 {
+        pub fn recordDestructCount(self: *const MatchTreeCtx, pat_id: Lifted.PatId) u32 {
             return @intCast(self.l.solved.lifted.recordDestructSpan(self.l.pat(pat_id).data.record).len);
         }
 
-        pub fn recordDestruct(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
+        pub fn recordDestruct(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
             const destruct = GuardedList.at(self.l.solved.lifted.recordDestructSpan(self.l.pat(pat_id).data.record), i);
             const index = self.l.recordFieldIndex(ty, destruct.name);
             return .{
@@ -11366,32 +11396,32 @@ const Lowerer = struct {
             };
         }
 
-        pub fn tupleItemCount(self: MatchTreeCtx, pat_id: Lifted.PatId) u32 {
+        pub fn tupleItemCount(self: *const MatchTreeCtx, pat_id: Lifted.PatId) u32 {
             return @intCast(self.l.solved.lifted.patSpan(self.l.pat(pat_id).data.tuple).len);
         }
 
-        pub fn tupleItem(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
+        pub fn tupleItem(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
             const items = self.l.solved.lifted.patSpan(self.l.pat(pat_id).data.tuple);
             const item_tys = self.l.tupleItemTypes(ty);
             if (items.len != item_tys.len) Common.invariant("tuple pattern arity differed from target tuple type");
             return .{ .index = i, .ty = GuardedList.at(item_tys, i), .pat = GuardedList.at(items, i) };
         }
 
-        pub fn nominalInner(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!SubPat {
+        pub fn nominalInner(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!SubPat {
             const inner = self.l.pat(pat_id).data.nominal;
             return .{ .index = 0, .ty = try self.l.nominalPatternBackingType(ty, inner), .pat = inner };
         }
 
-        pub fn tagVariant(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!layout.VariantIndex {
+        pub fn tagVariant(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!layout.VariantIndex {
             const tag = self.l.pat(pat_id).data.tag;
             return try self.l.tagIndexForPat(ty, tag.name, self.l.solved.lifted.patSpan(tag.payloads));
         }
 
-        pub fn tagPayloadCount(self: MatchTreeCtx, pat_id: Lifted.PatId) u32 {
+        pub fn tagPayloadCount(self: *const MatchTreeCtx, pat_id: Lifted.PatId) u32 {
             return @intCast(self.l.solved.lifted.patSpan(self.l.pat(pat_id).data.tag.payloads).len);
         }
 
-        pub fn tagPayload(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
+        pub fn tagPayload(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId, i: u32) Common.LowerError!SubPat {
             const tag = self.l.pat(pat_id).data.tag;
             const payloads = self.l.solved.lifted.patSpan(tag.payloads);
             const payload_tys = self.l.tagPayloadTypesByIndex(ty, try self.l.tagIndexForPat(ty, tag.name, payloads));
@@ -11404,7 +11434,7 @@ const Lowerer = struct {
         /// match is written at lists each label once and only its own variant
         /// can reach the match, so the arms are exhaustive once every label
         /// has one.
-        pub fn tagVariantCount(self: MatchTreeCtx, root: Type.TypeId) ?u32 {
+        pub fn tagVariantCount(self: *const MatchTreeCtx, root: Type.TypeId) ?u32 {
             var ty = root;
             while (true) {
                 const content = self.l.types.get(ty);
@@ -11441,7 +11471,7 @@ const Lowerer = struct {
             rest: ?struct { index: u32, pattern: ?Lifted.PatId },
         };
 
-        pub fn listView(self: MatchTreeCtx, pat_id: Lifted.PatId) ListPatView {
+        pub fn listView(self: *const MatchTreeCtx, pat_id: Lifted.PatId) ListPatView {
             const list = self.l.pat(pat_id).data.list;
             return .{
                 .fixed_count = @intCast(list.patterns.len),
@@ -11449,15 +11479,15 @@ const Lowerer = struct {
             };
         }
 
-        pub fn listElemPat(self: MatchTreeCtx, pat_id: Lifted.PatId, i: u32) Lifted.PatId {
+        pub fn listElemPat(self: *const MatchTreeCtx, pat_id: Lifted.PatId, i: u32) Lifted.PatId {
             return GuardedList.at(self.l.solved.lifted.patSpan(self.l.pat(pat_id).data.list.patterns), i);
         }
 
-        pub fn listElemTy(self: MatchTreeCtx, ty: Type.TypeId) Type.TypeId {
+        pub fn listElemTy(self: *const MatchTreeCtx, ty: Type.TypeId) Type.TypeId {
             return self.l.listElemType(ty);
         }
 
-        pub fn ctorKey(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!u128 {
+        pub fn ctorKey(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) Common.LowerError!u128 {
             return switch (self.l.pat(pat_id).data) {
                 .tag => |tag| try self.l.tagIndexForPat(ty, tag.name, self.l.solved.lifted.patSpan(tag.payloads)),
                 .int_lit => |value| @bitCast(value.toI128()),
@@ -11477,7 +11507,7 @@ const Lowerer = struct {
         }
 
         fn strShapeKey(
-            self: MatchTreeCtx,
+            self: *const MatchTreeCtx,
             prefix: []const u8,
             steps: []const Lifted.StrPatternStep,
             end: Lifted.StrPatternEnd,
@@ -11502,7 +11532,7 @@ const Lowerer = struct {
             try list.appendSlice(arena, bytes);
         }
 
-        pub fn intSwitchValue(self: MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) ?u64 {
+        pub fn intSwitchValue(self: *const MatchTreeCtx, pat_id: Lifted.PatId, ty: Type.TypeId) ?u64 {
             const pat_data = self.l.pat(pat_id).data;
             if (pat_data != .int_lit) return null;
             const value: i128 = pat_data.int_lit.toI128();
@@ -11532,7 +11562,7 @@ const Lowerer = struct {
             return @intCast(bits & mask);
         }
 
-        fn intPrimitive(self: MatchTreeCtx, ty: Type.TypeId) ?MonoType.Primitive {
+        fn intPrimitive(self: *const MatchTreeCtx, ty: Type.TypeId) ?MonoType.Primitive {
             var current = ty;
             while (true) {
                 const content = self.l.types.get(current);
@@ -11579,7 +11609,7 @@ const Lowerer = struct {
             return true;
         }
 
-        pub fn strCaptureCount(self: MatchTreeCtx, pat_id: Lifted.PatId) u32 {
+        pub fn strCaptureCount(self: *const MatchTreeCtx, pat_id: Lifted.PatId) u32 {
             const data = self.l.pat(pat_id).data;
             return if (data == .str_pattern)
                 @intCast(self.l.solved.lifted.strPatternStepSpan(data.str_pattern.steps).len)
@@ -11587,24 +11617,24 @@ const Lowerer = struct {
                 0;
         }
 
-        pub fn strCapturePat(self: MatchTreeCtx, pat_id: Lifted.PatId, i: u32) ?Lifted.PatId {
+        pub fn strCapturePat(self: *const MatchTreeCtx, pat_id: Lifted.PatId, i: u32) ?Lifted.PatId {
             const str = self.l.pat(pat_id).data.str_pattern;
             return GuardedList.at(self.l.solved.lifted.strPatternStepSpan(str.steps), i).capture.get();
         }
 
-        pub fn stmtCount(self: MatchTreeCtx) usize {
+        pub fn stmtCount(self: *const MatchTreeCtx) usize {
             return self.l.result.store.cf_stmts.len();
         }
 
-        pub fn freshJoinPointId(self: MatchTreeCtx) LIR.JoinPointId {
+        pub fn freshJoinPointId(self: *const MatchTreeCtx) LIR.JoinPointId {
             return self.l.freshJoinPointId();
         }
 
-        pub fn joinJump(self: MatchTreeCtx, id: LIR.JoinPointId) Common.LowerError!LIR.CFStmtId {
+        pub fn joinJump(self: *const MatchTreeCtx, id: LIR.JoinPointId) Common.LowerError!LIR.CFStmtId {
             return try self.l.joinJump(self.where, id);
         }
 
-        pub fn addExitJoin(self: MatchTreeCtx, id: LIR.JoinPointId, body: LIR.CFStmtId, remainder: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn addExitJoin(self: *const MatchTreeCtx, id: LIR.JoinPointId, body: LIR.CFStmtId, remainder: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.result.store.addCFStmt(.{ .join = .{
                 .id = id,
                 .params = LIR.LocalSpan.empty(),
@@ -11613,38 +11643,38 @@ const Lowerer = struct {
             } }, self.where.glue());
         }
 
-        pub fn failTerminal(self: MatchTreeCtx) Common.LowerError!LIR.CFStmtId {
+        pub fn failTerminal(self: *const MatchTreeCtx) Common.LowerError!LIR.CFStmtId {
             if (self.comptime_site) |site| {
                 return try self.l.result.store.addCFStmt(try self.l.comptimeExhaustivenessFailed(site), self.where.glue());
             }
-            return try self.l.result.store.addCFStmt(.{ .runtime_error = {} }, self.where.glue());
+            return try self.l.patternMatchFailed(self.where);
         }
 
-        pub fn lirLocalForOcc(self: MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId, _: ?LIR.LocalId) Common.LowerError!LIR.LocalId {
+        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId, _: ?LIR.LocalId) Common.LowerError!LIR.LocalId {
             return try self.l.addTemp(ty);
         }
 
-        pub fn lirLocalDiscriminant(self: MatchTreeCtx) Common.LowerError!LIR.LocalId {
+        pub fn lirLocalDiscriminant(self: *const MatchTreeCtx) Common.LowerError!LIR.LocalId {
             return try self.l.addLocalForLayout(.u32);
         }
 
-        pub fn lirLocalU64(self: MatchTreeCtx) Common.LowerError!LIR.LocalId {
+        pub fn lirLocalU64(self: *const MatchTreeCtx) Common.LowerError!LIR.LocalId {
             return try self.l.addLocalForLayout(.u64);
         }
 
-        pub fn isZstLirLocal(self: MatchTreeCtx, local: LIR.LocalId) bool {
+        pub fn isZstLirLocal(self: *const MatchTreeCtx, local: LIR.LocalId) bool {
             return self.l.isZstLocal(local);
         }
 
-        pub fn defineZst(self: MatchTreeCtx, target: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn defineZst(self: *const MatchTreeCtx, target: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.assignZst(self.where, target, next);
         }
 
-        pub fn readDiscriminant(self: MatchTreeCtx, disc: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readDiscriminant(self: *const MatchTreeCtx, disc: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.addAssignRef(self.where.glue(), disc, LIR.RefOp.discriminant(source), next);
         }
 
-        pub fn readField(self: MatchTreeCtx, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, index: u32, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readField(self: *const MatchTreeCtx, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, index: u32, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.assignTypedRefRead(
                 self.where,
                 dest,
@@ -11656,7 +11686,7 @@ const Lowerer = struct {
             );
         }
 
-        pub fn readTagPayload(self: MatchTreeCtx, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, variant: layout.VariantIndex, index: u32, single: bool, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readTagPayload(self: *const MatchTreeCtx, dest: LIR.LocalId, ty: Type.TypeId, source: LIR.LocalId, variant: layout.VariantIndex, index: u32, single: bool, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             if (single) {
                 return try self.l.assignTypedRefRead(
                     self.where,
@@ -11683,35 +11713,35 @@ const Lowerer = struct {
             Common.invariant("callable pattern reached solved match lowering");
         }
 
-        pub fn readListLen(self: MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readListLen(self: *const MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.assignUnaryLowLevel(self.where, dest, .list_len, source, next);
         }
 
-        pub fn readListElemFront(self: MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, index: u64, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readListElemFront(self: *const MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, index: u64, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             const index_local = try self.l.addLocalForLayout(.u64);
             const get = try self.l.assignBinaryLowLevel(self.where, dest, .list_get_unsafe, source, index_local, next);
             return try self.l.assignU64Literal(self.where, index_local, @intCast(index), get);
         }
 
-        pub fn readListElemBack(self: MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, len_local: LIR.LocalId, back: u64, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readListElemBack(self: *const MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, len_local: LIR.LocalId, back: u64, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             const index_local = try self.l.addLocalForLayout(.u64);
             const get = try self.l.assignBinaryLowLevel(self.where, dest, .list_get_unsafe, source, index_local, next);
             return try self.l.lenMinusConst(self.where, index_local, len_local, @intCast(back), get);
         }
 
-        pub fn readListRest(self: MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, len_local: LIR.LocalId, front: u64, back: u64, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readListRest(self: *const MatchTreeCtx, dest: LIR.LocalId, source: LIR.LocalId, len_local: LIR.LocalId, front: u64, back: u64, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             // rest = sublist(source, { len: len - (front + back), start: front })
             const keep_len = try self.l.addLocalForLayout(.u64);
             const sublist = try self.l.assignListRest(self.where, dest, source, @intCast(front), keep_len, next);
             return try self.l.lenMinusConst(self.where, keep_len, len_local, @intCast(front + back), sublist);
         }
 
-        pub fn readNominalBacking(self: MatchTreeCtx, dest: LIR.LocalId, backing_ty: Type.TypeId, source: LIR.LocalId, nominal_ty: Type.TypeId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn readNominalBacking(self: *const MatchTreeCtx, dest: LIR.LocalId, backing_ty: Type.TypeId, source: LIR.LocalId, nominal_ty: Type.TypeId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             const source_layout = self.l.result.store.getLocal(source).layout_idx;
             return try self.l.assignNominalPatternBoundaryAtTypes(self.where, dest, backing_ty, source, nominal_ty, source_layout, next);
         }
 
-        pub fn switchStmt(self: MatchTreeCtx, cond: LIR.LocalId, values: []const u64, bodies: []const LIR.CFStmtId, default: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn switchStmt(self: *const MatchTreeCtx, cond: LIR.LocalId, values: []const u64, bodies: []const LIR.CFStmtId, default: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             const branches = try self.arena.alloc(LIR.CFSwitchBranch, values.len);
             for (branches, values, bodies) |*branch, value, body| {
                 branch.* = .{ .value = value, .body = body };
@@ -11724,7 +11754,7 @@ const Lowerer = struct {
             } }, self.where.glue());
         }
 
-        pub fn lenGteTest(self: MatchTreeCtx, len_local: LIR.LocalId, min: u64, then: LIR.CFStmtId, els: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn lenGteTest(self: *const MatchTreeCtx, len_local: LIR.LocalId, min: u64, then: LIR.CFStmtId, els: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             const required = try self.l.addLocalForLayout(.u64);
             const cond = try self.l.addLocalForLayout(.bool);
             const length_check = try self.l.boolSwitchNoContinuation(self.where, cond, then, els);
@@ -11732,7 +11762,7 @@ const Lowerer = struct {
             return try self.l.assignU64Literal(self.where, required, @intCast(min), compare);
         }
 
-        pub fn literalEqTest(self: MatchTreeCtx, source: LIR.LocalId, ty: Type.TypeId, pat_id: Lifted.PatId, on_match: LIR.CFStmtId, on_miss: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn literalEqTest(self: *const MatchTreeCtx, source: LIR.LocalId, ty: Type.TypeId, pat_id: Lifted.PatId, on_match: LIR.CFStmtId, on_miss: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             const literal: LiteralPattern = switch (self.l.pat(pat_id).data) {
                 .int_lit => |value| .{ .int_lit = value },
                 .dec_lit => |value| .{ .dec_lit = value },
@@ -11748,7 +11778,7 @@ const Lowerer = struct {
             return try self.l.lowerLiteralInto(self.where, lit_local, literal, compare);
         }
 
-        pub fn strArmCaptureLocals(self: MatchTreeCtx, pat_id: Lifted.PatId) Common.LowerError![]const ?LIR.LocalId {
+        pub fn strArmCaptureLocals(self: *const MatchTreeCtx, pat_id: Lifted.PatId) Common.LowerError![]const ?LIR.LocalId {
             const data = self.l.pat(pat_id).data;
             if (data == .str_lit) return &.{};
             if (data != .str_pattern) Common.invariant("string arm requested for non-string pattern");
@@ -11761,7 +11791,7 @@ const Lowerer = struct {
             return locals;
         }
 
-        pub fn buildStrArm(self: MatchTreeCtx, pat_id: Lifted.PatId, capture_locals: []const ?LIR.LocalId, on_match: LIR.CFStmtId) Common.LowerError!LIR.StrMatchArm {
+        pub fn buildStrArm(self: *const MatchTreeCtx, pat_id: Lifted.PatId, capture_locals: []const ?LIR.LocalId, on_match: LIR.CFStmtId) Common.LowerError!LIR.StrMatchArm {
             switch (self.l.pat(pat_id).data) {
                 .str_lit => |lit| return .{
                     .prefix = try self.l.lirStrLiteral(lit),
@@ -11792,7 +11822,7 @@ const Lowerer = struct {
             }
         }
 
-        pub fn strMatchSet(self: MatchTreeCtx, source: LIR.LocalId, arms: []const LIR.StrMatchArm, on_miss: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn strMatchSet(self: *const MatchTreeCtx, source: LIR.LocalId, arms: []const LIR.StrMatchArm, on_miss: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.result.store.addCFStmt(.{ .str_match_set = .{
                 .source = source,
                 .arms = try self.l.result.store.addStrMatchArms(arms),
@@ -11800,15 +11830,15 @@ const Lowerer = struct {
             } }, self.where.glue());
         }
 
-        pub fn bindPatternLocal(self: MatchTreeCtx, local: Lifted.LocalId, ty: Type.TypeId, source: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn bindPatternLocal(self: *const MatchTreeCtx, local: Lifted.LocalId, ty: Type.TypeId, source: LIR.LocalId, next: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.bindLocalFromTyped(self.where, local, ty, source, next);
         }
 
-        pub fn guardTemp(self: MatchTreeCtx, guard: Lifted.ExprId) Common.LowerError!LIR.LocalId {
+        pub fn guardTemp(self: *const MatchTreeCtx, guard: Lifted.ExprId) Common.LowerError!LIR.LocalId {
             return try self.l.addTemp(try self.l.lowerExprTy(guard));
         }
 
-        pub fn boolSwitch(self: MatchTreeCtx, cond: LIR.LocalId, then: LIR.CFStmtId, els: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
+        pub fn boolSwitch(self: *const MatchTreeCtx, cond: LIR.LocalId, then: LIR.CFStmtId, els: LIR.CFStmtId) Common.LowerError!LIR.CFStmtId {
             return try self.l.boolSwitchNoContinuation(self.where, cond, then, els);
         }
     };
@@ -12178,12 +12208,12 @@ const Lowerer = struct {
     }
 
     /// Cursor states of a tested list pattern.
-    const ListPatternCursor = struct {
-        const start = 0;
+    const ListPatternCursor = enum(u8) {
+        start,
         /// The captured rest bound.
-        const rest = 1;
+        rest,
         /// A fixed element's subpattern lowered.
-        const element = 2;
+        element,
     };
 
     /// Lower a list pattern as a sequence of tests that all share a single
@@ -12197,7 +12227,7 @@ const Lowerer = struct {
         const elem_ty = self.listElemType(task.ty);
         const fixed_count: i64 = @intCast(elems.len);
         const rest_index: ?u32 = if (list.rest.get()) |rest| rest.index else null;
-        switch (task.cursor) {
+        switch (@as(ListPatternCursor, @fromBackingInt(task.cursor))) {
             ListPatternCursor.start => {
                 if (elems.len == 0) {
                     if (list.rest.get()) |rest| {
@@ -12220,7 +12250,7 @@ const Lowerer = struct {
                 // simply aliases the source; a bare `..` binds nothing.
                 if (list.rest.get()) |rest| {
                     if (rest.pattern.get()) |rest_pattern| {
-                        task.cursor = ListPatternCursor.rest;
+                        task.cursor = @backingInt(ListPatternCursor.rest);
                         if (elems.len == 0) {
                             task.rest_local = task.source;
                         } else {
@@ -12254,12 +12284,11 @@ const Lowerer = struct {
                     task.current = try self.assignU64Literal(where, index_local, @intCast(i), task.current);
                 }
             },
-            ListPatternCursor.element + 1...std.math.maxInt(u8) => unreachable, // task.cursor is only ever set to a ListPatternCursor constant
         }
 
         if (task.index != 0) {
             task.index -= 1;
-            task.cursor = ListPatternCursor.element;
+            task.cursor = @backingInt(ListPatternCursor.element);
             task.part_local = try self.addTemp(elem_ty);
             return .{ .call = subpatternTask(task, GuardedList.at(elems, task.index), elem_ty, task.part_local, task.current) };
         }
@@ -12323,10 +12352,9 @@ const Lowerer = struct {
                 .next = next,
             } }, where.source()),
             .str_lit => |value| blk: {
-                const str_lit = self.stringLiteral(value);
                 break :blk try self.result.store.addCFStmt(.{ .assign_literal = .{
                     .target = target,
-                    .value = .{ .str_literal = try self.result.store.insertStringView(str_lit.backing, str_lit.offset, str_lit.len) },
+                    .value = .{ .str_literal = try self.lirStrLiteral(value) },
                     .next = next,
                 } }, where.source());
             },
@@ -12524,13 +12552,22 @@ const Lowerer = struct {
         const crash = if (comptime_site) |site|
             try self.result.store.addCFStmt(try self.comptimeExhaustivenessFailed(site), where.glue())
         else
-            try self.result.store.addCFStmt(.{ .runtime_error = {} }, where.glue());
+            try self.patternMatchFailed(where);
         const matched = try self.lowerPatternThen(where, pat_id, source, next, miss, next);
         return try self.result.store.addCFStmt(.{ .join = .{
             .id = miss.join_id,
             .params = LIR.LocalSpan.empty(),
             .body = crash,
             .remainder = matched,
+        } }, where.glue());
+    }
+
+    /// The terminal of a failed match or destructure with no compile-time
+    /// exhaustiveness site: the crash every strategy reports for a value no
+    /// pattern matches.
+    fn patternMatchFailed(self: *Lowerer, where: LowerSite) Common.LowerError!LIR.CFStmtId {
+        return try self.result.store.addCFStmt(.{ .crash = .{
+            .msg = .{ .literal = try self.result.store.insertString("pattern match failed") },
         } }, where.glue());
     }
 
@@ -13693,20 +13730,20 @@ const Lowerer = struct {
     }
 
     /// Cursor states of a conversion into storage.
-    const IntoStorageCursor = struct {
-        const start = 0;
+    const IntoStorageCursor = enum(u8) {
+        start,
         /// The value converted into the target's storage directly.
-        const converted = 1;
+        converted,
         /// The value boxed into the target's storage.
-        const boxed = 2;
+        boxed,
         /// The source's storage unboxed into its value.
-        const unboxed = 3;
+        unboxed,
     };
 
     fn stepIntoStorage(self: *Lowerer, _: LowerSite, frame: *BoundaryFrame, task: TypedConversion, input: ?(?LIR.CFStmtId)) Common.LowerError!BoundaryStep {
         // `first` holds the source value local, `second` the target value
         // local.
-        switch (frame.cursor) {
+        switch (@as(IntoStorageCursor, @fromBackingInt(frame.cursor))) {
             IntoStorageCursor.start => {
                 const source_value_layout = try self.layoutOfType(task.source_ty);
                 const source_storage_layout = self.result.store.getLocal(task.source).layout_idx;
@@ -13718,35 +13755,34 @@ const Lowerer = struct {
                 const target_value_layout = try self.layoutOfType(task.target_ty);
                 const target_storage_layout = self.result.store.getLocal(task.target).layout_idx;
                 if (self.layoutsShareRepresentation(target_storage_layout, target_value_layout)) {
-                    frame.cursor = IntoStorageCursor.converted;
+                    frame.cursor = @backingInt(IntoStorageCursor.converted);
                     return .{ .call = .{ .typed = .{ .target = task.target, .target_ty = task.target_ty, .source = frame.first, .source_ty = task.source_ty, .next = task.next } } };
                 }
                 frame.second = try self.addLocalForLayout(target_value_layout);
-                frame.cursor = IntoStorageCursor.boxed;
+                frame.cursor = @backingInt(IntoStorageCursor.boxed);
                 return .{ .call = .{ .box = .{ .target = task.target, .source = frame.second, .source_layout = target_value_layout, .next = task.next } } };
             },
             IntoStorageCursor.boxed => {
-                frame.cursor = IntoStorageCursor.converted;
+                frame.cursor = @backingInt(IntoStorageCursor.converted);
                 return .{ .call = .{ .typed = .{ .target = frame.second, .target_ty = task.target_ty, .source = frame.first, .source_ty = task.source_ty, .next = input.?.? } } };
             },
             IntoStorageCursor.converted => {
                 const current = input.?.?;
                 if (frame.first == task.source) return .{ .ret = current };
-                frame.cursor = IntoStorageCursor.unboxed;
+                frame.cursor = @backingInt(IntoStorageCursor.unboxed);
                 return .{ .call = .{ .box = .{ .target = frame.first, .source = task.source, .source_layout = self.result.store.getLocal(task.source).layout_idx, .next = current } } };
             },
             IntoStorageCursor.unboxed => return .{ .ret = input.?.? },
-            IntoStorageCursor.unboxed + 1...std.math.maxInt(u8) => unreachable, // frame.cursor is only ever set to an IntoStorageCursor constant
         }
     }
 
     /// Cursor states of a box boundary.
-    const BoxCursor = struct {
-        const start = 0;
+    const BoxCursor = enum(u8) {
+        start,
         /// A struct layout conversion was attempted.
-        const struct_layout = 1;
+        struct_layout,
         /// A tag-union layout conversion was attempted.
-        const tag_union_layout = 2;
+        tag_union_layout,
     };
 
     fn stepBoxBoundary(self: *Lowerer, where: LowerSite, frame: *BoundaryFrame, task: @FieldType(BoundaryTask, "box"), input: ?(?LIR.CFStmtId)) Common.LowerError!BoundaryStep {
@@ -13756,7 +13792,7 @@ const Lowerer = struct {
         const target_layout = self.result.store.getLocal(target).layout_idx;
         const target_content = self.result.layouts.getLayout(target_layout);
         const source_content = self.result.layouts.getLayout(task.source_layout);
-        switch (frame.cursor) {
+        switch (@as(BoxCursor, @fromBackingInt(frame.cursor))) {
             BoxCursor.start => {
                 if (target_layout == task.source_layout) return .{ .ret = try self.assignLocal(where, target, source, next) };
                 // A demand-shaped body reads a list or box of holes only as
@@ -13776,16 +13812,15 @@ const Lowerer = struct {
                     return .{ .ret = try self.assignUnaryLowLevel(where, target, .box_unbox, source, next) };
                 }
                 if (target_content.tag == .struct_ and source_content.tag == .struct_) {
-                    frame.cursor = BoxCursor.struct_layout;
+                    frame.cursor = @backingInt(BoxCursor.struct_layout);
                     return .{ .call = .{ .struct_layout = .{ .target = target, .target_content = target_content, .source = source, .source_content = source_content, .next = next } } };
                 }
             },
             BoxCursor.struct_layout => if (input.?) |converted| return .{ .ret = converted },
             BoxCursor.tag_union_layout => if (input.?) |converted| return .{ .ret = converted },
-            BoxCursor.tag_union_layout + 1...std.math.maxInt(u8) => unreachable, // frame.cursor is only ever set to a BoxCursor constant
         }
-        if (frame.cursor != BoxCursor.tag_union_layout and target_content.tag == .tag_union and source_content.tag == .tag_union) {
-            frame.cursor = BoxCursor.tag_union_layout;
+        if (frame.cursor != @backingInt(BoxCursor.tag_union_layout) and target_content.tag == .tag_union and source_content.tag == .tag_union) {
+            frame.cursor = @backingInt(BoxCursor.tag_union_layout);
             return .{ .call = .{ .tag_union_layout = .{ .target = target, .target_content = target_content, .source = source, .source_content = source_content, .next = next } } };
         }
 
@@ -13976,16 +14011,16 @@ const Lowerer = struct {
     }
 
     /// Cursor states of a variant conversion.
-    const VariantCursor = struct {
-        const start = 0;
+    const VariantCursor = enum(u8) {
+        start,
         /// The target was a box whose backing this variant fills first.
-        const boxed = 1;
+        boxed,
         /// The payload converted; read it from the source.
-        const payload = 2;
+        payload,
     };
 
     fn stepVariantBoundary(self: *Lowerer, where: LowerSite, frame: *BoundaryFrame, task: VariantConversion, input: ?(?LIR.CFStmtId)) Common.LowerError!BoundaryStep {
-        switch (frame.cursor) {
+        switch (@as(VariantCursor, @fromBackingInt(frame.cursor))) {
             VariantCursor.start => {},
             VariantCursor.boxed => {
                 var backing_task = task;
@@ -13999,7 +14034,6 @@ const Lowerer = struct {
                 .op = .tagPayloadStruct(task.source, task.source_index, task.source_index),
                 .next = input.?.?,
             } } },
-            VariantCursor.payload + 1...std.math.maxInt(u8) => unreachable, // frame.cursor is only ever set to a VariantCursor constant
         }
         const target = task.target;
         const next = task.next;
@@ -14013,7 +14047,7 @@ const Lowerer = struct {
         if (task.kind != .callable_to_erased) {
             if (self.boxBackingLayoutForDirectConstruction(target)) |backing_layout| {
                 frame.first = try self.addLocalForLayout(backing_layout);
-                frame.cursor = VariantCursor.boxed;
+                frame.cursor = @backingInt(VariantCursor.boxed);
                 return .{ .call = .{ .box = .{ .target = target, .source = frame.first, .source_layout = backing_layout, .next = next } } };
             }
         }
@@ -14046,7 +14080,7 @@ const Lowerer = struct {
                         .payload = target_payload,
                         .next = next,
                     } }, where.glue());
-                frame.cursor = VariantCursor.payload;
+                frame.cursor = @backingInt(VariantCursor.payload);
                 return .{ .call = .{ .tag_payload = .{
                     .target = target_payload,
                     .target_payloads = task.target_tag.payloads,
@@ -14081,7 +14115,7 @@ const Lowerer = struct {
                     .payload = target_payload,
                     .next = next,
                 } }, where.glue());
-                frame.cursor = VariantCursor.payload;
+                frame.cursor = @backingInt(VariantCursor.payload);
                 return .{ .call = .{ .into_storage = .{ .target = target_payload, .target_ty = target_capture_ty, .source = frame.second, .source_ty = source_capture_ty, .next = assign_tag } } };
             },
             .callable_to_erased => {
@@ -14099,12 +14133,12 @@ const Lowerer = struct {
                     .target = target,
                     .data = try self.result.store.addStmtRow(LIR.PackedErasedFnData, .{
                         .proc = try self.markReachableFn(task.target_variant.target),
-                        .capture = capture,
-                        .capture_layout = capture_layout,
+                        .capture = .of(capture),
+                        .capture_layout = .of(capture_layout),
                         .on_drop = self.erasedCallableOnDrop(capture_layout),
                         .on_copy = self.erasedCallableOnDrop(capture_layout).copyCallback(),
-                        .frozen_capture_layout = try self.frozenCaptureLayout(capture_layout),
-                        .reuse = try self.erasedCallableReuseForPack(target, capture_layout),
+                        .frozen_capture_layout = .of(try self.frozenCaptureLayout(capture_layout)),
+                        .reuse = .of(try self.erasedCallableReuseForPack(target, capture_layout)),
                     }),
                     .next = next,
                 } }, where.glue());
@@ -14112,7 +14146,7 @@ const Lowerer = struct {
 
                 frame.layout_idx = self.localTagPayloadLayout(task.source, task.source_index, null);
                 frame.second = try self.addLocalForLayout(frame.layout_idx);
-                frame.cursor = VariantCursor.payload;
+                frame.cursor = @backingInt(VariantCursor.payload);
                 return .{ .call = .{ .into_storage = .{ .target = capture, .target_ty = target_capture_ty, .source = frame.second, .source_ty = source_capture_ty, .next = pack } } };
             },
         }
@@ -15826,8 +15860,8 @@ fn lirSymbol(symbol: Common.Symbol) LIR.Symbol {
 }
 
 fn lirInlineScopeId(scope: Lifted.InlineScopeId) LIR.InlineScopeId {
-    if (scope == Lifted.InlineScopeId.none) return LIR.InlineScopeId.none;
-    return .fromRow(scope.row());
+    const row = scope.get() orelse return LIR.InlineScopeId.none;
+    return .fromRow(@backingInt(row));
 }
 
 fn constFnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) std.mem.Allocator.Error!LirProgram.FnTemplate {

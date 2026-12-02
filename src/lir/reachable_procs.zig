@@ -217,6 +217,7 @@ const Pass = struct {
         for (self.result.const_roots.items) |root| {
             try self.markProc(root.proc);
             try self.markConstPlan(root.plan);
+            if (root.stored) |stored| try self.markConstPlan(stored.plan);
             // The evaluation publishes into this slot, so the slot outlives
             // having no reader in this program.
             if (root.value_slot) |slot| try self.markStaticData(slot);
@@ -1079,8 +1080,8 @@ test "reachable proc pass follows packed erased callable refs in static initiali
         .target = value,
         .data = try result.store.addStmtRow(LIR.PackedErasedFnData, .{
             .proc = callable_proc,
-            .capture = null,
-            .capture_layout = null,
+            .capture = .none,
+            .capture_layout = .none,
             .on_drop = .none,
         }),
         .next = initializer_ret,

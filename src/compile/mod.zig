@@ -144,6 +144,12 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/tuple_access_control_flow_receiver_test.zig"));
     std.testing.refAllDecls(@import("test/divergent_effect_operand_test.zig"));
     std.testing.refAllDecls(@import("test/nominal_destructure_binders_test.zig"));
+    std.testing.refAllDecls(@import("test/top_level_destructure_rejected_code_test.zig"));
+    std.testing.refAllDecls(@import("test/erroneous_var_reassignment_test.zig"));
+    std.testing.refAllDecls(@import("test/shared_exhaustiveness_site_test.zig"));
+    std.testing.refAllDecls(@import("test/zero_sized_variant_payload_test.zig"));
+    std.testing.refAllDecls(@import("test/unfixed_constant_instance_test.zig"));
+    std.testing.refAllDecls(@import("test/zero_sized_struct_construction_test.zig"));
     std.testing.refAllDecls(@import("test/retired_branch_value_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10831_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11302_test.zig"));
@@ -183,6 +189,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_10977_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10980_test.zig"));
     std.testing.refAllDecls(@import("test/llvm_inline_policy_test.zig"));
+    std.testing.refAllDecls(@import("test/llvm_str_match_table_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11004_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10991_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11103_test.zig"));
@@ -222,6 +229,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/source_single_use_inline_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11249_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11263_test.zig"));
+    std.testing.refAllDecls(@import("test/stored_image_parts_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11286_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11299_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11290_test.zig"));
@@ -239,6 +247,8 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13056_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13140_test.zig"));
     std.testing.refAllDecls(@import("test/boxy_descriptor_demand_test.zig"));
+    std.testing.refAllDecls(@import("test/boxy_unit_dependencies_test.zig"));
+    std.testing.refAllDecls(@import("test/platform_binder_rank_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12745_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12727_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12717_test.zig"));
@@ -263,6 +273,8 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12061_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13005_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13016_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13342_test.zig"));
+    std.testing.refAllDecls(@import("test/alias_associated_block_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11301_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11303_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11310_test.zig"));
@@ -276,6 +288,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_11392_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11393_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11418_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13347_test.zig"));
     std.testing.refAllDecls(@import("test/compile_time_value_paths_test.zig"));
     std.testing.refAllDecls(@import("test/cold_warm_runtime_program_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11441_test.zig"));
@@ -293,6 +306,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_11527_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11908_test.zig"));
     std.testing.refAllDecls(@import("test/packed_tag_lists_test.zig"));
+    std.testing.refAllDecls(@import("test/polymorphic_constant_instances_test.zig"));
     std.testing.refAllDecls(@import("test/optimized_literal_roots_test.zig"));
     std.testing.refAllDecls(@import("test/demand_driven_ctfe_test.zig"));
     std.testing.refAllDecls(@import("test/value_form_roots_test.zig"));

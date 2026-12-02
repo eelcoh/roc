@@ -269,9 +269,9 @@ const CliBuildEnvOptions = struct {
     source_dir_override: ?[]const u8 = null,
     post_check_publication_mode: compile.build.PostCheckPublicationMode = .executable_artifacts,
     runtime_lowering: ?compile.build.RuntimeLoweringConfig = null,
-    /// The strategy the command's runtime program lowers under
-    /// (`Coordinator.specialization_strategy`), which every command names: a
-    /// command with no runtime consumer names `.boxy`, as `roc check` does.
+    /// The command's compile-time and runtime strategy
+    /// (`Coordinator.specialization_strategy`). Commands without a runtime
+    /// consumer default to `.boxy` but may explicitly select `.lss`.
     specialization_strategy: base.SpecializationStrategy,
     /// The bundle URL a URL/installed root came from; becomes the root's
     /// package identity in place of the extracted path.
@@ -304,8 +304,7 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     build_env.resolution_config = opts.resolution_config;
     build_env.setWatchInputTracking(opts.track_watch_inputs);
     build_env.setPostCheckPublicationMode(opts.post_check_publication_mode);
-    const object_target = roc_target.host_cpu.nativeTarget();
-    build_env.boxy_object_lowering = lowering_policy.compileTimeObjectLowering(object_target);
+    build_env.boxy_object_lowering = lowering_policy.compileTimeObjectLowering(inProcessUnitTarget());
     build_env.boxy_object_lowering.?.embedded = embeddedBoxyUnits();
     if (opts.runtime_lowering) |config| build_env.setRuntimeLowering(config);
     if (opts.source_dir_override) |source_dir| {
@@ -329,6 +328,20 @@ fn initCliBuildEnv(ctx: *CliCtx, opts: CliBuildEnvOptions) InitCliBuildEnvError!
     punk_roc.install(&build_env); // punkroc: the build reads `.punk` files
 
     return build_env;
+}
+
+/// The target of every unit whose code runs in the compiler's own process:
+/// compile-time evaluation's objects, `roc test`'s test units and a glue
+/// spec's units. It is the native target at the CPU level this machine
+/// executes, so a baseline machine never runs code compiled above its level,
+/// and the three share the units they have in common.
+fn inProcessUnitTarget() RocTarget {
+    return roc_target.host_cpu.nativeTarget();
+}
+
+test "units run in the compiler's process are compiled for the CPU level this machine executes" {
+    try std.testing.expectEqual(roc_target.host_cpu.level(), inProcessUnitTarget().cpuLevel());
+    try std.testing.expectEqual(inProcessUnitTarget(), lowering_policy.compileTimeObjectLowering(inProcessUnitTarget()).target);
 }
 
 const CacheManager = compile.CacheManager;
@@ -937,11 +950,8 @@ else
     2 * 1024 * 1024 * 1024 * 1024; // 2TB for 64-bit Linux
 
 fn configuredSharedMemorySize() usize {
-    if (comptime build_options.shared_memory_size > std.math.maxInt(usize)) {
+    return comptime std.math.cast(usize, build_options.shared_memory_size) orelse
         @compileError("-Dshared-memory-size does not fit in usize for this target");
-    }
-
-    return @intCast(build_options.shared_memory_size);
 }
 
 /// Floor for the retry loop in `createSharedMemory`. Set to the
@@ -1036,6 +1046,9 @@ var debug_allocator: std.heap.DebugAllocator(.{ .stack_trace_frames = build_opti
     .backing_allocator = std.heap.page_allocator,
 };
 
+/// In a Debug build, the wrapper over `debug_allocator` that makes stale borrows fail.
+var stale_borrow_allocator: if (base.StaleBorrowAllocator.available) base.StaleBorrowAllocator else void = undefined;
+
 fn renderValidationError(
     ctx: *CliCtx,
     result: platform_validation.ValidationResult,
@@ -1074,8 +1087,9 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
     var gpa_tracy: tracy.TracyAllocator(null) = undefined;
     var gpa, const is_safe = gpa: {
         // Debug builds use the leak-checking debug allocator; -Ddebug-gpa forces it
-        // in release builds too (e.g. to leak-check a ReleaseSafe binary). Everything
-        // else uses the fast target allocator—see base.defaultGpa.
+        // in release builds too (e.g. to leak-check a ReleaseSafe binary). A Debug
+        // build also wraps it in base.StaleBorrowAllocator. Everything else uses
+        // the fast target allocator—see base.defaultGpa.
         const use_debug_allocator = builtin.os.tag != .freestanding and
             (builtin.mode == .debug or build_options.debug_gpa);
         if (use_debug_allocator) {
@@ -1086,12 +1100,17 @@ pub fn main(init: std.process.Init) Allocator.Error!void {
             if (builtin.link_libc and std.valgrind.runningOnValgrind() != 0) {
                 break :gpa .{ std.heap.c_allocator, false };
             }
+            if (base.StaleBorrowAllocator.available) {
+                stale_borrow_allocator = .init(debug_allocator.allocator(), .{});
+                break :gpa .{ stale_borrow_allocator.allocator(), true };
+            }
             break :gpa .{ debug_allocator.allocator(), true };
         }
         break :gpa .{ base.defaultGpa(), false };
     };
     defer restoreWindowsConsoleCodePage();
     defer if (is_safe) {
+        if (base.StaleBorrowAllocator.available) stale_borrow_allocator.flush();
         std.debug.assert(build_options.debugGpaOk(debug_allocator.deinit()));
     };
 
@@ -1850,7 +1869,7 @@ fn checkedInterpreterHostIdentity(
     updateHashBytes(&hasher, "roc-run-checked-host-interface-v3");
     updateHashU32(&hasher, @backingInt(target_usize));
 
-    const declarations_hash = try root_artifact.platform_required_declarations.identityHash(&root_artifact.canonical_names, root_artifact.typesView());
+    const declarations_hash = try root_artifact.platform_required_declarations.identityHash(&root_artifact.canonical_names, &root_artifact.typesView());
     hasher.update(&declarations_hash);
     updatePlatformAppRelationIdentity(&hasher, root_artifact);
     updateHostBoundaryIdentity(&hasher, root_metadata);
@@ -6079,7 +6098,7 @@ fn writeDevRunImageToSharedMemory(
         );
         return error.UnsupportedTarget;
     } else {
-        const native_target = backend.HostLirCodeGen.roc_target;
+        const native_target = backend.LirCodeGenMod.host_lir_codegen_target;
         if (!devShimTargetCompatible(selected_target, native_target)) {
             return rejectRunTargetNotExecutable(ctx, selected_target);
         }
@@ -6800,6 +6819,9 @@ const RunUnits = struct {
     root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8,
     /// The root program's LIR, when this run lowered it.
     root: ?lir.CheckedPipeline.LoweredProgram,
+    /// The images the units' pool imports name, in the run's build
+    /// environment's constant stores.
+    pool_source: BuildPoolSource,
 
     /// Release the images, once the run image holds their code.
     fn releaseCode(self: *RunUnits, gpa: Allocator) void {
@@ -6811,6 +6833,7 @@ const RunUnits = struct {
 
     fn deinit(self: *RunUnits, gpa: Allocator) void {
         self.releaseCode(gpa);
+        self.pool_source.deinit();
         if (self.root) |*program| program.deinit();
         self.root = null;
         compile.watch_inputs.deinit(gpa, self.watch_inputs);
@@ -6941,9 +6964,12 @@ fn lowerRunUnits(
     updateHashBytes(&identity, "roc-run-unit-images-v1");
     identity.update(&interface_identity);
 
+    var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+    errdefer pool_source.deinit();
     const owned_library = library.?;
     library = null;
     return .{
+        .pool_source = pool_source,
         .target = target,
         .hot_reload = hot_reload,
         .root_artifact = root_artifact,
@@ -7014,7 +7040,9 @@ fn buildRunRootImage(
         target,
         .{},
     );
-    defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data);
+    // The pieces take the static data (`compileToPieces`).
+    var static_data_owned = true;
+    defer if (static_data_owned) compile.static_data_exports.deinitStaticData(ctx.gpa, static_data);
     const entrypoints = try nativeBuildEntrypoints(ctx, root_artifact, lowered);
     defer ctx.gpa.free(entrypoints);
 
@@ -7025,6 +7053,7 @@ fn buildRunRootImage(
     object_compiler.post_check_executor = build_env.postCheckExecutor();
     object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
     object_compiler.internal_entrypoints = true;
+    static_data_owned = false;
     var pieces = object_compiler.compileToPieces(
         &lowered.lir_result.store,
         &lowered.lir_result.layouts,
@@ -7061,7 +7090,7 @@ fn writeComposedRunImage(
     if (comptime !backend.host_lir_codegen_available) {
         unreachable; // `unitImageRunApplies` selects composed runs only on hosts whose units carry images
     } else {
-        if (!devShimTargetCompatible(units.target, backend.HostLirCodeGen.roc_target)) {
+        if (!devShimTargetCompatible(units.target, backend.LirCodeGenMod.host_lir_codegen_target)) {
             return rejectRunTargetNotExecutable(ctx, units.target);
         }
         reporter.begin("Run Image");
@@ -7097,6 +7126,7 @@ fn writeComposedRunImage(
             .host_symbols = try fast_dev_link.sortedUnion(ctx.arena, &.{ units.hosted_symbols, &host_symbols.runtime_symbols, sorted_shim_builtins, support_imports }),
             .shim_builtins = sorted_shim_builtins,
             .function_table_entry_size = if (target_arch == .aarch64) 8 else 12,
+            .pool = units.pool_source.source(),
         };
         var plan = run_image_link.plan(ctx.gpa, ctx.io.std_io, link_inputs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -7189,6 +7219,9 @@ fn writeComposedRunImage(
             .{ .name = "Sites filled", .count = timing.sites_patched },
             .{ .name = "Host sites", .count = timing.host_sites },
             .{ .name = "Rebased words", .count = timing.rebases },
+            .{ .name = "Stored images named", .count = timing.pool_named },
+            .{ .name = "Stored images placed", .count = timing.pool_placed },
+            .{ .name = "Stored image bytes", .count = timing.pool_bytes },
         });
         return .{ .descriptor = descriptor, .descriptor_offset = descriptor_offset };
     }
@@ -8368,6 +8401,36 @@ fn rocBuildOnce(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
     }
 }
 
+/// Names a default app's output after its original path, not the staged copy.
+/// Sets the basename rather than `output`, so the target's default extension
+/// (`.exe` on Windows) is still appended.
+fn setDefaultAppOutputBasename(ctx: *CliCtx, args: *cli_args.BuildArgs, original_path: []const u8) Allocator.Error!void {
+    if (args.output != null or args.synthetic_output_basename != null) return;
+    args.synthetic_output_basename = try base.module_path.getModuleNameAlloc(ctx.arena, original_path);
+}
+
+test "default app output keeps the target's default extension" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var io_state = Io.create(testing.io);
+    var ctx = CliCtx.init(testing.allocator, arena.allocator(), &io_state, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    var args: cli_args.BuildArgs = .{ .path = "/tmp/roc-staging/hello.roc" };
+    try setDefaultAppOutputBasename(&ctx, &args, "examples/hello.roc");
+    const base_path = try buildOutputBasePath(&ctx, args);
+    try testing.expectEqualStrings("hello.exe", try buildFinalOutputPath(&ctx, args, base_path, .exe, .x64win));
+    try testing.expectEqualStrings("hello", try buildFinalOutputPath(&ctx, args, base_path, .exe, .x64musl));
+
+    // An explicit --output is used as-is.
+    var explicit: cli_args.BuildArgs = .{ .path = "/tmp/roc-staging/hello.roc", .output = "out/app" };
+    try setDefaultAppOutputBasename(&ctx, &explicit, "examples/hello.roc");
+    const explicit_base = try buildOutputBasePath(&ctx, explicit);
+    try testing.expectEqualStrings("out/app", try buildFinalOutputPath(&ctx, explicit, explicit_base, .exe, .x64win));
+}
+
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
 
@@ -8406,9 +8469,7 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
     synthetic_args.synthetic_root_original_source = staged.original_source;
     synthetic_args.synthetic_root_header_len = staged.header_len;
     synthetic_args.synthetic_root_header_lines = staged.header_lines;
-    if (synthetic_args.output == null) {
-        synthetic_args.output = args.synthetic_output_basename orelse try base.module_path.getModuleNameAlloc(ctx.arena, args.path);
-    }
+    try setDefaultAppOutputBasename(ctx, &synthetic_args, args.path);
 
     switch (synthetic_args.opt) {
         .dev => return rocBuildNative(ctx, synthetic_args),
@@ -9052,7 +9113,7 @@ fn preloadWasmObject(
     };
 }
 
-fn configuredWasmStackBytes(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) usize {
+fn configuredWasmStackBytes(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) u64 {
     if (args.wasm_stack_size) |bytes| return bytes;
     if (wasm) |config| {
         if (config.initial_stack_size) |bytes| return bytes;
@@ -9064,7 +9125,7 @@ fn configuredWasmStackBytes(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTarg
 /// platform's targets config specifies one. Null lets the linker size memory
 /// from the data segments plus the stack, which is always sufficient for
 /// those regions. The host must grow memory for its heap independently.
-fn configuredWasmMinimumMemory(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) ?usize {
+fn configuredWasmMinimumMemory(args: cli_args.BuildArgs, wasm: ?roc_target.WasmTargetConfig) ?u64 {
     if (args.wasm_memory) |bytes| return bytes;
     if (wasm) |config| {
         if (config.minimum_memory) |bytes| return bytes;
@@ -9265,6 +9326,11 @@ fn staticDataFunctionPointerTargets(ctx: *CliCtx, static_data_exports: []const b
     return names.toOwnedSlice(ctx.arena);
 }
 
+/// The problem reported for a wasm memory configuration `target`'s program does not fit.
+fn wasmMemoryLayoutProblem(target: []const u8, problem: wasm_link.MemoryProblem) cli_problem.CliProblem {
+    return .{ .wasm_memory_layout = .{ .what = @tagName(problem.what), .needed = problem.needed, .configured = problem.configured, .target = target } };
+}
+
 /// Links one relocatable wasm app object against the platform's wasm inputs
 /// into `final_output_path`.
 fn linkWasmOutput(
@@ -9281,18 +9347,33 @@ fn linkWasmOutput(
     const stack_size = configuredWasmStackBytes(args, link_inputs.wasm);
     const global_base = if (link_inputs.wasm) |wasm| wasm.global_base else null;
     const maximum_memory = if (link_inputs.wasm) |wasm| wasm.maximum_memory else null;
-    switch (linker.wasmStackLayout(global_base)) {
-        .stack_first => if (maximum_memory) |bytes| {
+    const initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm);
+    // The maximum the link declares, as `linker.link` passes it to wasm-ld.
+    const declared_maximum: ?u64 = switch (linker.wasmStackLayout(global_base)) {
+        .stack_first => maximum: {
             const limit = linker.stackFirstMaximumMemory(stack_size);
-            if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
-                .target = link_inputs.target_name,
-                .maximum_memory = bytes,
-                .limit = limit,
-                .stack_size = stack_size,
-            } });
+            if (maximum_memory) |bytes| {
+                if (bytes > limit) return ctx.fail(.{ .wasm_maximum_memory_too_large = .{
+                    .target = link_inputs.target_name,
+                    .maximum_memory = bytes,
+                    .limit = limit,
+                    .stack_size = stack_size,
+                } });
+            }
+            // The stack is the lowest region of memory, so memory holds at
+            // least the stack. wasm-ld reads a maximum of 0 as no maximum at
+            // all, so a maximum the stack does not fit under never reaches it.
+            const maximum = maximum_memory orelse limit;
+            if (maximum < stack_size) return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+                .what = .maximum_memory_too_small,
+                .needed = stack_size,
+                .configured = maximum,
+            }));
+            break :maximum maximum;
         },
-        .data_first => {},
-    }
+        .data_first => maximum_memory,
+    };
+    var memory_problem: ?linker.WasmMemoryProblem = null;
     const link_config = linker.LinkConfig{
         .target_format = .wasm,
         .target_abi = null,
@@ -9305,8 +9386,9 @@ fn linkWasmOutput(
         .extra_args = &.{},
         .can_exit_early = false,
         .disable_output = false,
-        .wasm_initial_memory = configuredWasmMinimumMemory(args, link_inputs.wasm),
+        .wasm_initial_memory = initial_memory,
         .wasm_maximum_memory = maximum_memory,
+        .wasm_memory_problem = &memory_problem,
         .wasm_stack_size = stack_size,
         .wasm_import_memory = if (link_inputs.wasm) |wasm| wasm.import_memory.importsMemory() else false,
         .wasm_zero_filled_memory = configuredWasmZeroFilledMemory(link_inputs.wasm),
@@ -9319,6 +9401,21 @@ fn linkWasmOutput(
         .scratch_dir = scratch_dir,
     };
     linker.link(ctx, link_config) catch |err| {
+        // wasm-ld finds a size too small only when that size was passed to it.
+        if (memory_problem) |problem| {
+            const configured: ?u64 = switch (problem.what) {
+                .initial_memory_too_small => initial_memory,
+                .maximum_memory_too_small => declared_maximum,
+            };
+            if (configured) |bytes| return ctx.fail(wasmMemoryLayoutProblem(link_inputs.target_name, .{
+                .what = switch (problem.what) {
+                    .initial_memory_too_small => .initial_memory_too_small,
+                    .maximum_memory_too_small => .maximum_memory_too_small,
+                },
+                .needed = problem.needed,
+                .configured = bytes,
+            }));
+        }
         return failLink(ctx, err, link_inputs.target_name);
     };
 }
@@ -9919,7 +10016,10 @@ fn compileLlvmAppObject(
         codegen.enable_default_platform_runtime = enable_default_platform_runtime;
         codegen.enable_default_platform_hosted_calls = enable_default_platform_hosted_calls;
         codegen.enable_default_platform_diagnostics = enable_default_platform_hosted_calls and emit_debug_info;
-        codegen.optimize_for_size = llvmOptimizationLevel(args.opt) == .size;
+        codegen.optimization = switch (llvmOptimizationLevel(args.opt)) {
+            .size => .size,
+            .speed => .speed,
+        };
         codegen.stack_checks = stack_checks;
         codegen.debug_producer = "roc " ++ @import("compiler_version").compiler_version;
         defer codegen.deinit();
@@ -10414,6 +10514,34 @@ fn finishBuildCommand(
 /// The objects of every module of a `.boxy` build other than the root
 /// program's, materialized for linking, and the hosted symbols they
 /// reference.
+/// The constant pool's source for this build's unit images: the images
+/// every checked module of the build stores, by digest (design.md
+/// "Constant Pool").
+const BuildPoolSource = struct {
+    index: check.ConstStore.ImageIndex,
+
+    fn init(gpa: Allocator, build_env: *BuildEnv) Allocator.Error!BuildPoolSource {
+        var self: BuildPoolSource = .{ .index = .init(gpa) };
+        errdefer self.index.deinit();
+        try build_env.registerConstStores(&self.index);
+        return self;
+    }
+
+    fn deinit(self: *BuildPoolSource) void {
+        self.index.deinit();
+    }
+
+    fn source(self: *BuildPoolSource) backend.dev.UnitImage.PoolSource {
+        return .{ .context = self, .find = find };
+    }
+
+    fn find(context: *anyopaque, digest: [32]u8) error{OutOfMemory}!?backend.dev.UnitImage.PoolImage {
+        const self: *BuildPoolSource = @ptrCast(@alignCast(context));
+        const image = try self.index.find(digest) orelse return null;
+        return .{ .bytes = image.bytes, .pointers = image.pointers, .alignment = image.alignment };
+    }
+};
+
 const BoxyLibraryObjects = struct {
     /// Every library unit's pieces, in unit order; empty for a fast dev
     /// link, which reads `images` instead.
@@ -10509,10 +10637,12 @@ const BoxyUnitTests = struct {
 /// filing each object in the per-module Boxy object cache under the
 /// module's extended checked key and restoring the ones already there
 /// (design.md "Caching Under `.boxy`"). A module's unit starts once its
-/// imports' units are done, since its calls compile against their export
-/// interfaces, and units with no such wait run in parallel on the
-/// post-check executor. A module with platform requirements has no object
-/// of its own: the root unit lowers its workers at the app's types.
+/// dependencies' units are done (`Coordinator.unitDependencyKeys`: its
+/// imports, and every module its lowering sees outside its import closure),
+/// since its calls compile against their export interfaces, and units with
+/// no such wait run in parallel on the post-check executor. A module with
+/// platform requirements has no object of its own: the root unit lowers its
+/// workers at the app's types.
 fn buildBoxyLibraryObjects(
     ctx: *CliCtx,
     policy: BoxyUnitPolicy,
@@ -10546,9 +10676,11 @@ fn buildBoxyLibraryObjects(
         if (artifact.platform_type_inputs.requirements.items().len != 0) continue;
         try units.append(ctx.gpa, artifact);
     }
-    // A module's body calls imports its root never sees, and a unit is keyed
-    // on its imports' exports, so every import has a unit in the link. The
-    // link drops the code nothing reaches.
+    // A module's body calls imports its root never sees, a unit is keyed
+    // on its imports' exports, and its calls compile against the exports of
+    // every module its lowering sees, so each of its dependencies has a
+    // unit in the link (`Coordinator.unitDependencyKeys`). The link drops
+    // the code nothing reaches.
     var seen_units = std.AutoHashMap([32]u8, void).init(ctx.gpa);
     defer seen_units.deinit();
     var distinct: usize = 0;
@@ -10561,10 +10693,12 @@ fn buildBoxyLibraryObjects(
     var next_unit: usize = 0;
     while (next_unit < units.items.len) : (next_unit += 1) {
         const importer = units.items[next_unit];
-        for (importer.direct_import_module_keys.items()) |key| {
-            const imported = digests.artifacts.get(key.bytes) orelse continue;
+        const dependency_keys = try build_env.unitDependencyKeys(ctx.gpa, importer);
+        defer ctx.gpa.free(dependency_keys);
+        for (dependency_keys) |key| {
+            const imported = digests.artifacts.get(key) orelse continue;
             if (imported.platform_type_inputs.requirements.items().len != 0) continue;
-            if ((try seen_units.getOrPut(key.bytes)).found_existing) continue;
+            if ((try seen_units.getOrPut(key)).found_existing) continue;
             try units.append(ctx.gpa, imported);
         }
     }
@@ -10607,7 +10741,8 @@ fn buildBoxyLibraryObjects(
     defer index_by_key.deinit();
     for (units.items, 0..) |artifact, index| try index_by_key.put(artifact.key.bytes, @intCast(index));
 
-    // Each unit's imports among the units, and the units importing it.
+    // Each unit's dependencies among the units, and the units depending on
+    // it.
     const remaining = try ctx.gpa.alloc(u32, units.items.len);
     defer ctx.gpa.free(remaining);
     @memset(remaining, 0);
@@ -10618,8 +10753,10 @@ fn buildBoxyLibraryObjects(
     }
     for (dependents) |*list| list.* = .empty;
     for (units.items, 0..) |artifact, index| {
-        for (artifact.direct_import_module_keys.items()) |import_key| {
-            const imported = index_by_key.get(import_key.bytes) orelse continue;
+        const dependency_keys = try build_env.unitDependencyKeys(ctx.gpa, artifact);
+        defer ctx.gpa.free(dependency_keys);
+        for (dependency_keys) |dependency_key| {
+            const imported = index_by_key.get(dependency_key) orelse continue;
             remaining[index] += 1;
             try dependents[imported].append(ctx.gpa, @intCast(index));
         }
@@ -10683,12 +10820,12 @@ fn buildBoxyLibraryObjects(
     var restored: u32 = 0;
     var built: u32 = 0;
     var done: usize = 0;
-    // A unit runs once its imports' units are done: its task keys it from
-    // what they recorded, then restores or builds it. A unit left to run
-    // holds back its importers. Lanes no unit is ready for hash the
-    // waiting units' own parts of their digests meanwhile, so a unit whose
-    // turn comes keys itself from what is already hashed; the digest tasks
-    // take ids past the units'.
+    // A unit runs once its dependencies' units are done: its task keys it
+    // from what its imports recorded, then restores or builds it. A unit
+    // left to run holds back its dependents. Lanes no unit is ready for
+    // hash the waiting units' own parts of their digests meanwhile, so a
+    // unit whose turn comes keys itself from what is already hashed; the
+    // digest tasks take ids past the units'.
     var ready: std.ArrayList(u32) = .empty;
     defer ready.deinit(ctx.gpa);
     for (remaining, 0..) |count, index| if (count == 0) try ready.append(ctx.gpa, @intCast(index));
@@ -11836,7 +11973,7 @@ const WasmFastLink = struct {
             error.UndefinedExports => return ctx.fail(.{ .wasm_exports_undefined = .{ .symbols = outcome.undefined_exports, .target = target_name } }),
             error.ImportConflict => return ctx.fail(.{ .wasm_import_conflict = .{ .symbol = outcome.conflict.?, .target = target_name } }),
             error.EngineLimit => return ctx.fail(.{ .wasm_engine_limit = .{ .what = outcome.limit.?.what, .count = outcome.limit.?.count, .limit = outcome.limit.?.limit, .target = target_name } }),
-            error.MemoryLayout => return ctx.fail(.{ .wasm_memory_layout = .{ .what = @tagName(outcome.memory.?.what), .needed = outcome.memory.?.needed, .configured = outcome.memory.?.configured, .target = target_name } }),
+            error.MemoryLayout => return ctx.fail(wasmMemoryLayoutProblem(target_name, outcome.memory.?)),
             error.ParameterLimit => {
                 for (outcome.parameters) |problem| try ctx.addProblem(.{ .wasm_host_parameter_limit = .{
                     .symbol = problem.symbol,
@@ -12211,6 +12348,8 @@ const FastDevLink = struct {
             },
         };
 
+        var pool_source = try BuildPoolSource.init(ctx.gpa, build_env);
+        defer pool_source.deinit();
         var timing: patch_link.Timing = .{};
         var outcome: patch_link.Outcome = .{};
         const linked: patch_link.LinkError!void = switch (self.spec.format) {
@@ -12220,6 +12359,7 @@ const FastDevLink = struct {
                 .units = units,
                 .root = library.images.len,
                 .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .macho => macho_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = macho_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
@@ -12227,6 +12367,7 @@ const FastDevLink = struct {
                 .units = units,
                 .root = library.images.len,
                 .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
             .coff => coff_patch_link.link(ctx.gpa, ctx.arena, ctx.io.std_io, .{
                 .host = coff_host_prelink.View.init(record_bytes) catch unreachable, // the job or the prelink admitted the record
@@ -12234,6 +12375,7 @@ const FastDevLink = struct {
                 .units = units,
                 .root = library.images.len,
                 .host_required = self.spec.host_required,
+                .pool = pool_source.source(),
             }, &self.output, build_env.postCheckExecutor(), &timing, &outcome),
         };
         linked catch |err| {
@@ -12280,6 +12422,9 @@ const FastDevLink = struct {
             .{ .name = "Patch sites", .count = timing.sites_patched },
             .{ .name = "References fixed", .count = timing.refs_fixed },
             .{ .name = "Hole bytes dropped", .count = timing.hole_bytes },
+            .{ .name = "Stored images named", .count = timing.pool_named },
+            .{ .name = "Stored images placed", .count = timing.pool_placed },
+            .{ .name = "Stored image bytes", .count = timing.pool_bytes },
         });
     }
 };
@@ -12459,7 +12604,10 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     defer ctx.gpa.free(entrypoints);
 
     const static_data_exports = try buildCommandStaticData(ctx, &reporter, root_artifact, imported_artifacts, relation_artifacts, &lowered, target);
-    defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
+    // Root pieces take the static data (`compileToPieces`) and keep it alive
+    // while they live; every other path releases it here.
+    var static_data_owned = true;
+    defer if (static_data_owned) compile.static_data_exports.deinitStaticData(ctx.gpa, static_data_exports);
 
     if (target_arch == .wasm32) {
         reporter.begin(code_generation_phase_name);
@@ -12495,6 +12643,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
 
     if (boxy_library) |library| {
+        static_data_owned = false;
         var root_pieces = object_compiler.compileToPieces(
             &lowered.lir_result.store,
             &lowered.lir_result.layouts,
@@ -13375,7 +13524,6 @@ fn buildCliTestPlan(
         defer checking_results.deinit(ctx.gpa);
         for (artifact.compile_time_roots.roots.items()) |root| {
             if (root.kind != .expect or root.request_eligibility != .ineligible) continue;
-            if (std.debug.runtime_safety) std.debug.assert(try artifact.bodies().exprContainsDiagnosticError(root.rootExpr()));
             try checking_results.append(ctx.gpa, .{
                 .result = .compiler_error,
                 .order = @backingInt(root.id),
@@ -13739,47 +13887,51 @@ fn collectExpectBindingPatterns(
         .statement => |statement| statement,
         .def, .expr, .required_binding, .hoisted, .literal, .literal_argument => return allocator.alloc(CIR.Pattern.Idx, 0),
     };
-    const statement = env.store.getStatement(statement_idx);
-    if (statement != .s_expect) return allocator.alloc(CIR.Pattern.Idx, 0);
+    const statement = env.store.statementAs(statement_idx, .s_expect) orelse return allocator.alloc(CIR.Pattern.Idx, 0);
 
     var stack = std.ArrayList(CIR.Expr.Idx).empty;
     defer stack.deinit(allocator);
-    try stack.append(allocator, statement.s_expect.body);
+    try stack.append(allocator, statement.body);
 
     var patterns = std.ArrayList(CIR.Pattern.Idx).empty;
     errdefer patterns.deinit(allocator);
 
     while (stack.pop()) |expr_idx| {
-        switch (env.store.getExpr(expr_idx)) {
-            .e_lookup_local => |lookup| {
+        switch (env.store.exprKind(expr_idx)) {
+            .e_lookup_local => {
+                const lookup = env.store.exprView(expr_idx).e_lookup_local.decode();
                 if (std.mem.findScalar(CIR.Pattern.Idx, patterns.items, lookup.pattern_idx) == null) {
                     try patterns.append(allocator, lookup.pattern_idx);
                 }
             },
-            .e_list => |list| try appendExprSpanForExpectBindings(env, allocator, &stack, list.elems),
-            .e_tuple => |tuple| try appendExprSpanForExpectBindings(env, allocator, &stack, tuple.elems),
-            .e_str => |str| try appendExprSpanForExpectBindings(env, allocator, &stack, str.span),
-            .e_tag => |tag| try appendExprSpanForExpectBindings(env, allocator, &stack, tag.args),
-            .e_call => |call| {
+            .e_list => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_list.get(.elems)),
+            .e_tuple => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_tuple.get(.elems)),
+            .e_str => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_str.get(.span)),
+            .e_tag => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_tag.get(.args)),
+            .e_call => {
+                const call = env.store.exprView(expr_idx).e_call.decode();
                 try stack.append(allocator, call.func);
                 try appendExprSpanForExpectBindings(env, allocator, &stack, call.args);
             },
-            .e_record => |record| {
+            .e_record => {
+                const record = env.store.exprView(expr_idx).e_record.decode();
                 if (record.ext) |ext| try stack.append(allocator, ext);
                 for (env.store.sliceRecordFields(record.fields)) |field_idx| {
                     try stack.append(allocator, env.store.getRecordField(field_idx).value);
                 }
             },
-            .e_block => |block| {
+            .e_block => {
+                const block = env.store.exprView(expr_idx).e_block.decode();
                 try stack.append(allocator, block.final_expr);
                 for (0..block.stmts.span.len) |stmt_offset| {
                     const stmt_idx = env.store.statementAt(block.stmts, stmt_offset);
-                    switch (env.store.getStatement(stmt_idx)) {
-                        inline .s_decl, .s_var, .s_reassign, .s_expr => |decl| try stack.append(allocator, decl.expr),
-                        .s_expect => |stmt| try stack.append(allocator, stmt.body),
-                        .s_dbg => |stmt| try stack.append(allocator, stmt.expr),
-                        .s_return => |stmt| try stack.append(allocator, stmt.expr),
-                        .s_for => |stmt| {
+                    switch (env.store.statementKind(stmt_idx)) {
+                        inline .s_decl, .s_var, .s_reassign, .s_expr => |kind| try stack.append(allocator, @field(env.store.statementView(stmt_idx), @tagName(kind)).get(.expr)),
+                        .s_expect => try stack.append(allocator, env.store.statementView(stmt_idx).s_expect.get(.body)),
+                        .s_dbg => try stack.append(allocator, env.store.statementView(stmt_idx).s_dbg.get(.expr)),
+                        .s_return => try stack.append(allocator, env.store.statementView(stmt_idx).s_return.get(.expr)),
+                        .s_for => {
+                            const stmt = env.store.statementView(stmt_idx).s_for.decode();
                             try stack.append(allocator, stmt.expr);
                             try stack.append(allocator, stmt.body);
                         },
@@ -13800,7 +13952,8 @@ fn collectExpectBindingPatterns(
                     }
                 }
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = env.store.exprView(expr_idx).e_if.decode();
                 try stack.append(allocator, if_expr.final_else);
                 for (env.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                     const branch = env.store.getIfBranch(branch_idx);
@@ -13808,7 +13961,8 @@ fn collectExpectBindingPatterns(
                     try stack.append(allocator, branch.body);
                 }
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = env.store.exprView(expr_idx).e_match.decode();
                 try stack.append(allocator, match_expr.cond);
                 for (env.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                     const branch = env.store.getMatchBranch(branch_idx);
@@ -13816,48 +13970,55 @@ fn collectExpectBindingPatterns(
                     if (branch.guard) |guard| try stack.append(allocator, guard);
                 }
             },
-            .e_lambda => |lambda| try stack.append(allocator, lambda.body),
-            .e_closure => |closure| try stack.append(allocator, closure.lambda_idx),
-            .e_nominal => |nominal| try stack.append(allocator, nominal.backing_expr),
-            .e_nominal_external => |nominal| try stack.append(allocator, nominal.backing_expr),
-            .e_binop => |binop| {
+            .e_lambda => try stack.append(allocator, env.store.exprView(expr_idx).e_lambda.get(.body)),
+            .e_closure => try stack.append(allocator, env.store.exprView(expr_idx).e_closure.get(.lambda_idx)),
+            .e_nominal => try stack.append(allocator, env.store.exprView(expr_idx).e_nominal.get(.backing_expr)),
+            .e_nominal_external => try stack.append(allocator, env.store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+            .e_binop => {
+                const binop = env.store.exprView(expr_idx).e_binop.decode();
                 try stack.append(allocator, binop.lhs);
                 try stack.append(allocator, binop.rhs);
             },
-            .e_unary_minus => |unary| try stack.append(allocator, unary.expr),
-            .e_field_access => |field| try stack.append(allocator, field.receiver),
-            inline .e_method_call, .e_dispatch_call => |call| {
+            .e_unary_minus => try stack.append(allocator, env.store.exprView(expr_idx).e_unary_minus.get(.expr)),
+            .e_field_access => try stack.append(allocator, env.store.exprView(expr_idx).e_field_access.get(.receiver)),
+            inline .e_method_call, .e_dispatch_call => |kind| {
+                const call = @field(env.store.exprView(expr_idx), @tagName(kind)).decode();
                 try stack.append(allocator, call.receiver);
                 try appendExprSpanForExpectBindings(env, allocator, &stack, call.args);
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = env.store.exprView(expr_idx).e_interpolation.decode();
                 try stack.append(allocator, interpolation.first);
                 try appendExprSpanForExpectBindings(env, allocator, &stack, interpolation.parts);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = env.store.exprView(expr_idx).e_structural_eq.decode();
                 try stack.append(allocator, eq.lhs);
                 try stack.append(allocator, eq.rhs);
             },
-            .e_structural_hash => |hash| {
+            .e_structural_hash => {
+                const hash = env.store.exprView(expr_idx).e_structural_hash.decode();
                 try stack.append(allocator, hash.value);
                 try stack.append(allocator, hash.hasher);
             },
-            .e_method_eq => |eq| {
+            .e_method_eq => {
+                const eq = env.store.exprView(expr_idx).e_method_eq.decode();
                 try stack.append(allocator, eq.lhs);
                 try stack.append(allocator, eq.rhs);
             },
-            .e_type_method_call => |call| try appendExprSpanForExpectBindings(env, allocator, &stack, call.args),
-            .e_type_dispatch_call => |call| try appendExprSpanForExpectBindings(env, allocator, &stack, call.args),
-            .e_tuple_access => |access| try stack.append(allocator, access.tuple),
-            .e_dbg => |dbg| try stack.append(allocator, dbg.expr),
-            .e_expect_err => |expect_err| try stack.append(allocator, expect_err.expr),
-            .e_expect => |expect_expr| try stack.append(allocator, expect_expr.body),
-            .e_return => |ret| try stack.append(allocator, ret.expr),
-            .e_for => |for_expr| {
+            .e_type_method_call => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_type_method_call.get(.args)),
+            .e_type_dispatch_call => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_type_dispatch_call.get(.args)),
+            .e_tuple_access => try stack.append(allocator, env.store.exprView(expr_idx).e_tuple_access.get(.tuple)),
+            .e_dbg => try stack.append(allocator, env.store.exprView(expr_idx).e_dbg.get(.expr)),
+            .e_expect_err => try stack.append(allocator, env.store.exprView(expr_idx).e_expect_err.get(.expr)),
+            .e_expect => try stack.append(allocator, env.store.exprView(expr_idx).e_expect.get(.body)),
+            .e_return => try stack.append(allocator, env.store.exprView(expr_idx).e_return.get(.expr)),
+            .e_for => {
+                const for_expr = env.store.exprView(expr_idx).e_for.decode();
                 try stack.append(allocator, for_expr.expr);
                 try stack.append(allocator, for_expr.body);
             },
-            .e_run_low_level => |run| try appendExprSpanForExpectBindings(env, allocator, &stack, run.args),
+            .e_run_low_level => try appendExprSpanForExpectBindings(env, allocator, &stack, env.store.exprView(expr_idx).e_run_low_level.get(.args)),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -13898,7 +14059,7 @@ fn sourceBindingForPattern(env: *const ModuleEnv, pattern_idx: CIR.Pattern.Idx) 
         const def = env.store.getDef(def_idx);
         if (def.pattern != pattern_idx) continue;
 
-        const expr_tag = std.meta.activeTag(env.store.getExpr(def.expr));
+        const expr_tag = env.store.exprKind(def.expr);
         if (expr_tag == .e_lambda or expr_tag == .e_closure or expr_tag == .e_hosted_lambda) return null;
 
         const pattern_region = env.store.getPatternRegion(def.pattern);
@@ -14665,7 +14826,7 @@ const LirExpectSites = struct {
     fn lessThan(self: LirExpectSites, lhs: u32, rhs: u32) bool {
         const a = self.sites[lhs];
         const b = self.sites[rhs];
-        if (a.loc.file != b.loc.file) return a.loc.file < b.loc.file;
+        if (a.loc.file != b.loc.file) return @backingInt(a.loc.file) < @backingInt(b.loc.file);
         if (a.region.start.offset != b.region.start.offset) return a.region.start.offset < b.region.start.offset;
         return a.region.end.offset < b.region.end.offset;
     }
@@ -14673,7 +14834,7 @@ const LirExpectSites = struct {
     fn module(self: LirExpectSites, index: u32) [32]u8 {
         const site = self.sites[index];
         if (!site.loc.hasLocation()) base.invariant("test expect site has no source location", .{});
-        return self.store.sourceFileModuleIdentity(site.loc.file);
+        return self.store.sourceFileModuleIdentity(site.loc.fileIndex());
     }
 
     fn region(self: LirExpectSites, index: u32) base.Region {
@@ -15580,7 +15741,7 @@ fn runCompiledTestPlan(
 /// no unit of the app has in view.
 fn unitImageTestApplies(opt: cli_args.OptLevel, no_cache: bool, strategy: base.SpecializationStrategy, root: *const check.CheckedArtifact.CheckedModuleArtifact) bool {
     if (root.module_identity.kind == .default_app) return false;
-    return unitImageRunApplies(opt, no_cache, strategy, RocTarget.detectNative());
+    return unitImageRunApplies(opt, no_cache, strategy, inProcessUnitTarget());
 }
 
 /// Whether this compiler can load test units' images into its own process.
@@ -15601,43 +15762,46 @@ const UnitTestImage = struct {
     hosted_symbols: []const []const u8,
 };
 
-/// A `roc test` program as test units: built or restored, then loaded into
-/// the compiler's own process, where their wrappers run the test roots.
-const UnitImageTestProgram = struct {
+/// Unit images loaded into the compiler's own process. Each image's imports
+/// bind to the in-process host's symbols, the builtins' implementations, the
+/// compiler's Boxy runtime, the exports of the images loaded before it, and,
+/// for a hosted symbol, a stub that crashes exactly as a hosted call in an
+/// in-process evaluation does. Every image is loaded after everything it
+/// imports from.
+const LoadedUnitImages = struct {
     gpa: Allocator,
-    tables: RunUnitTables,
-    library: ?BoxyLibraryObjects = null,
-    /// The root unit's image, when the root pairs with a platform. Owned.
-    root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8 = null,
     loaded: std.ArrayList(backend.dev.UnitImageLoader.Loaded) = .empty,
     /// What the loaded images export, by name: a procedure two units define
-    /// binds to the first image loaded.
+    /// binds to the first image loaded. The names borrow the images' bytes.
     exports: std.StringHashMapUnmanaged(backend.dev.UnitImageLoader.Binding) = .empty,
     /// Each hosted symbol the units call, bound to a stub that crashes as
     /// a hosted call in an in-process test does.
     hosted: std.StringHashMapUnmanaged(usize) = .empty,
     hosted_stubs: ?backend.dev.ExecutableMemory = null,
-    /// Every loaded image's expect sites, in load order: the program-wide
-    /// site table.
-    sites: std.ArrayList(compile.boxy_object_cache.ExpectSiteRecord) = .empty,
-    wrappers: std.AutoHashMapUnmanaged(UnitTestRootKey, eval.Inspected.UnitImageBoolRootEntryFn) = .empty,
+    /// What the images' code is run for, which a hosted stub's crash names.
+    hosted_unavailable_while: []const u8 = "evaluating at compile time",
+    /// The stored images the loaded images' pool imports name, placed once
+    /// each (design.md "Constant Pool"), and the build's constant stores
+    /// they are found in when this owns them.
+    pool: ?backend.dev.UnitImageLoader.Pool = null,
+    owned_pool_source: ?*BuildPoolSource = null,
 
-    fn deinit(self: *UnitImageTestProgram) void {
+    fn deinit(self: *LoadedUnitImages) void {
         for (self.loaded.items) |*image| image.unload();
+        if (self.pool) |*pool| pool.deinit();
+        if (self.owned_pool_source) |source| {
+            source.deinit();
+            self.gpa.destroy(source);
+        }
         self.loaded.deinit(self.gpa);
         self.exports.deinit(self.gpa);
         self.hosted.deinit(self.gpa);
         if (self.hosted_stubs) |*stubs| stubs.deinit();
-        self.sites.deinit(self.gpa);
-        self.wrappers.deinit(self.gpa);
-        if (self.library) |library| library.deinit(self.gpa);
-        if (self.root_image) |image| self.gpa.free(image);
-        self.tables.deinit();
     }
 
     /// Binds one image's imports while it loads.
     const LoadContext = struct {
-        program: *UnitImageTestProgram,
+        images: *LoadedUnitImages,
         site_base: u32,
 
         fn resolve(context: *anyopaque, name: []const u8) ?backend.dev.UnitImageLoader.Binding {
@@ -15647,26 +15811,50 @@ const UnitImageTestProgram = struct {
             // code calls it.
             if (builtins_registry.BuiltinFn.fromSymbolName(name)) |builtin_fn| return .{ .address = builtin_fn.wrapperAddress(), .function = true };
             if (backend.dev.HostSplice.hostFunction(name)) |address| return .{ .address = address, .function = true };
-            if (self.program.exports.get(name)) |binding| return binding;
-            if (self.program.hosted.get(name)) |address| return .{ .address = address, .function = true };
+            if (self.images.exports.get(name)) |binding| return binding;
+            if (self.images.hosted.get(name)) |address| return .{ .address = address, .function = true };
             return null;
         }
     };
 
-    /// Load `image`, whose sites start at the next program-wide site id.
-    fn load(self: *UnitImageTestProgram, image: UnitTestImage) CliMainError!void {
-        const view = backend.dev.UnitImage.View.init(image.bytes) catch |err| base.invariant("roc test invariant violated: an admitted test unit image does not read: {s}", .{@errorName(err)});
-        var context: LoadContext = .{ .program = self, .site_base = @intCast(self.sites.items.len) };
+    /// Bind the loaded images' pool imports to the images `source` finds.
+    fn attachPool(self: *LoadedUnitImages, source: backend.dev.UnitImage.PoolSource) void {
+        std.debug.assert(self.pool == null);
+        self.pool = .{ .gpa = self.gpa, .source = source };
+    }
+
+    /// Bind the loaded images' pool imports to the images the constant
+    /// stores of `build_env`'s checked modules hold.
+    fn attachBuildPool(self: *LoadedUnitImages, build_env: *BuildEnv) Allocator.Error!void {
+        const source = try self.gpa.create(BuildPoolSource);
+        errdefer self.gpa.destroy(source);
+        source.* = try BuildPoolSource.init(self.gpa, build_env);
+        self.owned_pool_source = source;
+        self.attachPool(source.source());
+    }
+
+    /// Load the image in `bytes`, which outlives it, binding its expect-site
+    /// base to `site_base`, and record what it exports. `code_locations` is
+    /// the image's `CodeLocations`, or empty. The returned image is valid
+    /// until the next load.
+    fn load(
+        self: *LoadedUnitImages,
+        bytes: []align(backend.dev.UnitImage.alignment.toByteUnits()) const u8,
+        site_base: u32,
+        code_locations: []const u8,
+    ) CliMainError!*const backend.dev.UnitImageLoader.Loaded {
+        const view = backend.dev.UnitImage.View.init(bytes) catch |err| base.invariant("unit image invariant violated: an admitted unit image does not read: {s}", .{@errorName(err)});
+        var context: LoadContext = .{ .images = self, .site_base = site_base };
         var diagnostic: backend.dev.UnitImageLoader.Diagnostic = .{};
         try self.loaded.ensureUnusedCapacity(self.gpa, 1);
-        var loaded = backend.dev.UnitImageLoader.load(self.gpa, view, .{ .context = &context, .resolve = LoadContext.resolve }, &diagnostic) catch |err| switch (err) {
+        var loaded = backend.dev.UnitImageLoader.load(self.gpa, view, .{ .context = &context, .resolve = LoadContext.resolve, .pool = if (self.pool) |*pool| pool else null }, &diagnostic) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FlushInstructionCacheFailed => return error.FlushInstructionCacheFailed,
-            error.UndefinedImport => base.invariant("roc test invariant violated: a test unit's image imports {s}, which nothing loaded defines", .{diagnostic.name}),
-            error.SiteOutOfRange => base.invariant("roc test invariant violated: a test unit's image has a reference to '{s}' out of its field's reach", .{diagnostic.name}),
+            error.UndefinedImport => base.invariant("unit image invariant violated: a unit's image imports {s}, which nothing loaded defines", .{diagnostic.name}),
+            error.SiteOutOfRange => base.invariant("unit image invariant violated: a unit's image has a reference to '{s}' out of its field's reach", .{diagnostic.name}),
         };
         errdefer loaded.unload();
-        (backend.dev.CodeLocations{ .bytes = image.tests.code_locations }).dumpAllocationMap(@intFromPtr(loaded.text().ptr));
+        (backend.dev.CodeLocations{ .bytes = code_locations }).dumpAllocationMap(@intFromPtr(loaded.text().ptr));
         const symbols = view.symbols();
         try self.exports.ensureUnusedCapacity(self.gpa, @intCast(view.exports().len));
         for (view.exports()) |index| {
@@ -15675,26 +15863,21 @@ const UnitImageTestProgram = struct {
             if (entry.found_existing) continue;
             entry.value_ptr.* = .{ .address = loaded.symbolAddress(symbol), .function = symbol.type == @backingInt(backend.dev.UnitImage.SymbolType.func) };
         }
-        try self.wrappers.ensureUnusedCapacity(self.gpa, @intCast(image.tests.test_roots.len));
-        for (image.tests.test_roots) |root| {
-            if (root.symbol >= symbols.len) base.invariant("roc test invariant violated: a test unit's wrapper names symbol {d} of {d}", .{ root.symbol, symbols.len });
-            self.wrappers.putAssumeCapacity(.{ .module = root.module, .root_index = root.root_index }, @ptrFromInt(loaded.symbolAddress(symbols[root.symbol])));
-        }
-        try self.sites.appendSlice(self.gpa, image.tests.expect_sites);
         self.loaded.appendAssumeCapacity(loaded);
+        return &self.loaded.items[self.loaded.items.len - 1];
     }
 
     /// Bind every one of `names` the units call to a stub that reports the
     /// call as a crash, as a hosted call in an in-process test does. The
     /// stub calls `roc_crashed(message, length)` in the host's own calling
     /// convention and traps after it.
-    fn bindHostedStubs(self: *UnitImageTestProgram, arena: Allocator, names: []const []const u8) CliMainError!void {
+    fn bindHostedStubs(self: *LoadedUnitImages, arena: Allocator, names: []const []const u8) CliMainError!void {
         if (names.len == 0) return;
         const stub_size: usize = if (builtin.cpu.arch == .aarch64) 15 * 4 else 4 + 10 + 10 + 10 + 2 + 2;
         const crashed = @import("builtins").in_process_host.Symbol.roc_crashed.address();
         const code = try arena.alloc(u8, names.len * stub_size);
         for (names, 0..) |name, index| {
-            const message = try std.fmt.allocPrint(arena, "hosted function `{s}` is not available while evaluating at compile time", .{name});
+            const message = try std.fmt.allocPrint(arena, "hosted function `{s}` is not available while {s}", .{ name, self.hosted_unavailable_while });
             const stub = code[index * stub_size ..][0..stub_size];
             if (builtin.cpu.arch == .aarch64) {
                 // movz/movk x0, message; movz/movk x1, length; movz/movk
@@ -15736,6 +15919,44 @@ const UnitImageTestProgram = struct {
     }
 };
 
+/// A `roc test` program as test units: built or restored, then loaded into
+/// the compiler's own process, where their wrappers run the test roots.
+const UnitImageTestProgram = struct {
+    gpa: Allocator,
+    tables: RunUnitTables,
+    library: ?BoxyLibraryObjects = null,
+    /// The root unit's image, when the root pairs with a platform. Owned.
+    root_image: ?[]align(backend.dev.UnitImage.alignment.toByteUnits()) u8 = null,
+    images: LoadedUnitImages,
+    /// Every loaded image's expect sites, in load order: the program-wide
+    /// site table.
+    sites: std.ArrayList(compile.boxy_object_cache.ExpectSiteRecord) = .empty,
+    wrappers: std.AutoHashMapUnmanaged(UnitTestRootKey, eval.Inspected.UnitImageBoolRootEntryFn) = .empty,
+
+    fn deinit(self: *UnitImageTestProgram) void {
+        self.images.deinit();
+        self.sites.deinit(self.gpa);
+        self.wrappers.deinit(self.gpa);
+        if (self.library) |library| library.deinit(self.gpa);
+        if (self.root_image) |image| self.gpa.free(image);
+        self.tables.deinit();
+    }
+
+    /// Load `image`, whose sites start at the next program-wide site id.
+    fn load(self: *UnitImageTestProgram, image: UnitTestImage) CliMainError!void {
+        try self.wrappers.ensureUnusedCapacity(self.gpa, @intCast(image.tests.test_roots.len));
+        try self.sites.ensureUnusedCapacity(self.gpa, image.tests.expect_sites.len);
+        const loaded = try self.images.load(image.bytes, @intCast(self.sites.items.len), image.tests.code_locations);
+        const view = backend.dev.UnitImage.View.init(image.bytes) catch unreachable; // `LoadedUnitImages.load` read the same bytes
+        const symbols = view.symbols();
+        for (image.tests.test_roots) |root| {
+            if (root.symbol >= symbols.len) base.invariant("roc test invariant violated: a test unit's wrapper names symbol {d} of {d}", .{ root.symbol, symbols.len });
+            self.wrappers.putAssumeCapacity(.{ .module = root.module, .root_index = root.root_index }, @ptrFromInt(loaded.symbolAddress(symbols[root.symbol])));
+        }
+        self.sites.appendSliceAssumeCapacity(image.tests.expect_sites);
+    }
+};
+
 /// Build or restore `roc test`'s test units and load them: a test unit
 /// per module the planned roots need (design.md "Unit-Image Test
 /// Execution"), each restored from the per-module cache or lowered and
@@ -15749,9 +15970,10 @@ fn prepareUnitImageTests(
 ) CliMainError!UnitImageTestProgram {
     if (comptime !unit_image_tests_supported) unreachable; // unitImageTestApplies holds only on a compiler that loads unit images
     const Artifact = check.CheckedArtifact.CheckedModuleArtifact;
-    const target = RocTarget.detectNative();
-    var program: UnitImageTestProgram = .{ .gpa = ctx.gpa, .tables = RunUnitTables.init(ctx) };
+    const target = inProcessUnitTarget();
+    var program: UnitImageTestProgram = .{ .gpa = ctx.gpa, .tables = RunUnitTables.init(ctx), .images = .{ .gpa = ctx.gpa } };
     errdefer program.deinit();
+    try program.images.attachBuildPool(build_env);
     program.tables.digests = try build_env.boxyLinkDigests();
     const cache_manager = build_env.cache_manager orelse base.invariant("roc test invariant violated: a test run from unit images has no cache manager", .{});
     const root_artifact = build_env.rootModuleCheckedArtifact() orelse base.invariant("roc test invariant violated: a planned test program has no root module", .{});
@@ -15791,12 +16013,16 @@ fn prepareUnitImageTests(
         }
         try test_modules.append(ctx.gpa, planned.artifact);
     }
-    // The root unit calls into its modules' imports and the app.
+    // The root unit calls into its modules' dependencies and the app.
     if (paired_roots) {
-        for (paired.items) |artifact| for (artifact.direct_import_module_keys.items()) |key| {
-            const imported = program.tables.digests.artifacts.get(key.bytes) orelse continue;
-            try test_modules.append(ctx.gpa, imported);
-        };
+        for (paired.items) |artifact| {
+            const dependency_keys = try build_env.unitDependencyKeys(ctx.gpa, artifact);
+            defer ctx.gpa.free(dependency_keys);
+            for (dependency_keys) |key| {
+                const dependency = program.tables.digests.artifacts.get(key) orelse continue;
+                try test_modules.append(ctx.gpa, dependency);
+            }
+        }
         if (unit_root != root_artifact) try test_modules.append(ctx.gpa, root_artifact);
     }
 
@@ -15812,16 +16038,16 @@ fn prepareUnitImageTests(
     var seen_hosted = std.StringHashMap(void).init(ctx.arena);
     for (library.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
     if (root_unit) |unit| for (unit.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
-    try program.bindHostedStubs(ctx.arena, hosted_names.items);
-    // Every unit's imports are loaded before it: the builtins, then the
-    // rest after everything they import, then the root unit.
-    const order = try unitLoadOrder(ctx.gpa, library.artifacts);
+    try program.images.bindHostedStubs(ctx.arena, hosted_names.items);
+    // Every unit's dependencies are loaded before it: the builtins, then
+    // the rest after everything they depend on, then the root unit.
+    const order = try unitLoadOrder(ctx.gpa, build_env, library.artifacts);
     defer ctx.gpa.free(order);
     for (order) |index| try program.load(.{ .bytes = library.images[index], .tests = library.tests[index], .hosted_symbols = &.{} });
     if (root_unit) |unit| try program.load(unit);
     reporter.end();
     reporter.recordCounters("Test units", &.{
-        .{ .name = "Images loaded", .count = program.loaded.items.len },
+        .{ .name = "Images loaded", .count = program.images.loaded.items.len },
         .{ .name = "Expect sites", .count = program.sites.items.len },
         .{ .name = "Test root wrappers", .count = program.wrappers.count() },
     });
@@ -15829,8 +16055,9 @@ fn prepareUnitImageTests(
 }
 
 /// The order to load `artifacts`' units in: the first (the builtins), then
-/// each other one after every one of `artifacts` it imports.
-fn unitLoadOrder(gpa: Allocator, artifacts: []const *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error![]u32 {
+/// each other one after every one of `artifacts` it depends on
+/// (`Coordinator.unitDependencyKeys`), whose symbols its image imports.
+fn unitLoadOrder(gpa: Allocator, build_env: *BuildEnv, artifacts: []const *const check.CheckedArtifact.CheckedModuleArtifact) Allocator.Error![]u32 {
     var index_by_key = std.AutoHashMap([32]u8, u32).init(gpa);
     defer index_by_key.deinit();
     for (artifacts, 0..) |artifact, index| try index_by_key.put(artifact.key.bytes, @intCast(index));
@@ -15844,23 +16071,27 @@ fn unitLoadOrder(gpa: Allocator, artifacts: []const *const check.CheckedArtifact
     order[0] = 0;
     placed[0] = true;
     count = 1;
-    const Frame = struct { index: u32, next_import: usize };
+    const Frame = struct { index: u32, dependencies: []const [32]u8, next_dependency: usize };
     var stack: std.ArrayList(Frame) = .empty;
-    defer stack.deinit(gpa);
+    defer {
+        for (stack.items) |frame| gpa.free(frame.dependencies);
+        stack.deinit(gpa);
+    }
     for (1..artifacts.len) |start| {
         if (placed[start]) continue;
-        try stack.append(gpa, .{ .index = @intCast(start), .next_import = 0 });
+        try stack.ensureUnusedCapacity(gpa, 1);
+        stack.appendAssumeCapacity(.{ .index = @intCast(start), .dependencies = try build_env.unitDependencyKeys(gpa, artifacts[start]), .next_dependency = 0 });
         while (stack.items.len != 0) {
             const frame = &stack.items[stack.items.len - 1];
-            const imports = artifacts[frame.index].direct_import_module_keys.items();
-            if (frame.next_import < imports.len) {
-                const key = imports[frame.next_import];
-                frame.next_import += 1;
-                const imported = index_by_key.get(key.bytes) orelse continue;
-                if (placed[imported]) continue;
-                // Module imports are acyclic, so an import on the stack is
-                // never met again before it is placed.
-                try stack.append(gpa, .{ .index = imported, .next_import = 0 });
+            if (frame.next_dependency < frame.dependencies.len) {
+                const key = frame.dependencies[frame.next_dependency];
+                frame.next_dependency += 1;
+                const dependency = index_by_key.get(key) orelse continue;
+                if (placed[dependency]) continue;
+                // Unit dependencies are acyclic, so a dependency on the
+                // stack is never met again before it is placed.
+                try stack.ensureUnusedCapacity(gpa, 1);
+                stack.appendAssumeCapacity(.{ .index = dependency, .dependencies = try build_env.unitDependencyKeys(gpa, artifacts[dependency]), .next_dependency = 0 });
                 continue;
             }
             if (!placed[frame.index]) {
@@ -15868,7 +16099,7 @@ fn unitLoadOrder(gpa: Allocator, artifacts: []const *const check.CheckedArtifact
                 order[count] = frame.index;
                 count += 1;
             }
-            _ = stack.pop();
+            gpa.free(stack.pop().?.dependencies);
         }
     }
     std.debug.assert(count == artifacts.len);
@@ -15956,7 +16187,9 @@ fn unitTestRootImage(
     finishPostCheckLowering(reporter, &spec_timing, .boxy);
 
     const static_data = try compile.static_data_exports.buildStaticData(ctx.gpa, .{ .root = modules.root, .imports = imported_artifacts }, &lowered, target, .{});
-    defer compile.static_data_exports.deinitStaticData(ctx.gpa, static_data);
+    // The pieces take the static data (`compileToPieces`).
+    var static_data_owned = true;
+    defer if (static_data_owned) compile.static_data_exports.deinitStaticData(ctx.gpa, static_data);
     var wrappers = try compile.boxy_unit.testEntrypoints(ctx.gpa, &lowered, module_digests.items, root_indices.items);
     defer wrappers.deinit(ctx.gpa);
     reporter.begin(devBackendPhaseName(target));
@@ -15967,6 +16200,7 @@ fn unitTestRootImage(
     object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
     object_compiler.internal_entrypoints = true;
     object_compiler.relocatable_expect_sites = true;
+    static_data_owned = false;
     var pieces = object_compiler.compileToPieces(
         &lowered.lir_result.store,
         &lowered.lir_result.layouts,
@@ -16982,6 +17216,7 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
     switch (command) {
         .check => |args| {
             try argv.append(ctx.gpa, "check");
+            if (args.specialization_strategy) |strategy| try argv.append(ctx.gpa, if (strategy == .lss) "--specialize=yes" else "--specialize=no");
             if (args.main) |main_path| try appendOwnedArg(ctx.gpa, &argv, &owned, "--main={s}", .{main_path});
             if (args.time) try argv.append(ctx.gpa, "--time");
             if (args.timings) try argv.append(ctx.gpa, "--timings");
@@ -17028,6 +17263,21 @@ fn buildWatchChildArgv(ctx: *CliCtx, arg0: []const u8, command: WatchCommand, in
         .argv = try argv.toOwnedSlice(ctx.gpa),
         .owned = try owned.toOwnedSlice(ctx.gpa),
     };
+}
+
+test "watch check child argv preserves the compile-time strategy" {
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, std.testing.allocator, &io, .check);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    for ([_]?base.SpecializationStrategy{ null, .boxy, .lss }) |strategy| {
+        var child_argv = try buildWatchChildArgv(&ctx, "roc", .{ .check = .{ .specialization_strategy = strategy } }, "watch-inputs");
+        defer child_argv.deinit(std.testing.allocator);
+        const parsed = try cli_args.parse(std.testing.allocator, std.testing.io, child_argv.argv[1..]);
+        defer parsed.deinit(std.testing.allocator);
+        try std.testing.expectEqual(strategy, parsed.check.specialization_strategy);
+    }
 }
 
 test "watch child argv forwards every dependency replacement" {
@@ -17337,7 +17587,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             base.invariant("compiled module plan contains duplicate source module {s}", .{qualified_name});
         }
         const identity = artifact.module_identity.stable_hash;
-        const link_identity = lir.CheckedPipeline.BoxyModuleNames.stableName(check.CheckedArtifact.importedView(artifact));
+        const link_identity = lir.CheckedPipeline.BoxyModuleNames.stableName(&check.CheckedArtifact.importedView(artifact));
         entry.value_ptr.* = .{ .env = module.semantic.env, .common = &module.semantic.env.common, .path = module.path, .name = qualified_name, .identity = identity };
         try source_modules.bind(ctx.gpa, identity, workspace);
         try source_modules.bind(ctx.gpa, link_identity, workspace);
@@ -18753,16 +19003,168 @@ fn replReportingConfig(ctx: *CliCtx, mode: ReplMode) reporting.ReportingConfig {
 
 const glue = @import("glue");
 
-const RocGlueError = glue.GlueError || CliError || SourceRefResolveError || error{InvalidArguments};
+const RocGlueError = glue.GlueError || CliMainError || SourceRefResolveError || error{InvalidArguments};
+
+/// Whether `roc glue` runs its glue spec from unit images loaded into the
+/// compiler's own process (design.md "Unit-Image Glue Execution"): the same
+/// switch on optimization, strategy, cache presence and host as a composed
+/// dev run of a program for this machine. Every other glue run compiles the
+/// spec to a plugin object.
+fn unitImageGlueApplies(opt: cli_args.OptLevel, no_cache: bool, strategy: base.SpecializationStrategy) bool {
+    return unitImageRunApplies(opt, no_cache, strategy, inProcessUnitTarget());
+}
+
+/// A glue spec as unit images: its units built as a composed dev run builds
+/// them, each restored from the per-module cache or lowered and filed there,
+/// then loaded into the compiler's own process, where the root unit's
+/// `roc_make_glue` wrapper runs the spec. Everything the loaded generator
+/// borrows lives here, so this outlives the glue run.
+const UnitImageGlueGenerator = struct {
+    ctx: *CliCtx,
+    glue_spec: []const u8,
+    /// What the units lower against. The build environment's compile-time
+    /// evaluation records into it, so it outlives the build environment.
+    tables: ?RunUnitTables = null,
+    build_env: ?BuildEnv = null,
+    units: ?RunUnits = null,
+    imported_artifacts: []check.CheckedArtifact.ImportedModuleView = &.{},
+    relation_artifacts: []check.CheckedArtifact.ImportedModuleView = &.{},
+    boundary: ?lir.CheckedPipeline.BoxyEntrypointBoundary = null,
+    images: LoadedUnitImages,
+    /// Why `load` failed, which the command returns in place of the glue
+    /// module's summary of it.
+    failure: ?CliMainError = null,
+
+    fn init(ctx: *CliCtx, glue_spec: []const u8) UnitImageGlueGenerator {
+        return .{ .ctx = ctx, .glue_spec = glue_spec, .images = .{ .gpa = ctx.gpa, .hosted_unavailable_while = "running a glue spec" } };
+    }
+
+    fn deinit(self: *UnitImageGlueGenerator) void {
+        const gpa = self.ctx.gpa;
+        self.images.deinit();
+        if (self.boundary) |*boundary| boundary.deinit();
+        gpa.free(self.relation_artifacts);
+        gpa.free(self.imported_artifacts);
+        if (self.units) |*units| units.deinit(gpa);
+        if (self.build_env) |*build_env| build_env.deinit();
+        if (self.tables) |*tables| tables.deinit();
+    }
+
+    /// What the cache served of the glue spec and what this run built, as
+    /// `roc build --verbose` reports them.
+    fn printCacheStats(self: *UnitImageGlueGenerator) std.Io.Writer.Error!void {
+        const build_env = if (self.build_env) |*env| env else return;
+        const stats = build_env.getBuildStats();
+        const stdout = self.ctx.io.stdout();
+        try stdout.print("\n    Modules: {} total, {} cached, {} built\n", .{ stats.modules_total, stats.cache_hits, stats.modules_compiled });
+        try stdout.print("    Boxy objects: {} cached, {} built\n", .{ stats.boxy_objects_restored, stats.boxy_objects_built });
+    }
+
+    fn source(self: *UnitImageGlueGenerator) glue.GeneratorSource {
+        return .{ .context = self, .load = load };
+    }
+
+    fn load(context: *anyopaque) glue.GlueError!glue.LoadedGenerator {
+        const self: *UnitImageGlueGenerator = @ptrCast(@alignCast(context));
+        return self.prepare() catch |err| {
+            self.failure = err;
+            return error.CompilationFailed;
+        };
+    }
+
+    fn notGlueSpec(self: *UnitImageGlueGenerator, reporter: *progress.Reporter, comptime reason: []const u8) CliMainError {
+        reporter.fail();
+        const display_path = try reporting.displayPath(self.ctx.gpa, self.glue_spec, self.ctx.reportConfig(.stderr).source_path_base);
+        defer self.ctx.gpa.free(display_path);
+        self.ctx.io.stderr().print("Error: '{s}' is not a glue spec: " ++ reason ++ "\n", .{display_path}) catch {};
+        return error.InvalidArguments;
+    }
+
+    fn prepare(self: *UnitImageGlueGenerator) CliMainError!glue.LoadedGenerator {
+        if (comptime !unit_image_tests_supported) unreachable; // unitImageGlueApplies holds only on a compiler that loads unit images
+        const ctx = self.ctx;
+        const target = inProcessUnitTarget();
+        var reporter = makeReporter(ctx, "roc glue", false);
+        defer reporter.deinit();
+        reporter.start();
+        errdefer reporter.fail();
+
+        self.tables = RunUnitTables.init(ctx);
+        const tables = &self.tables.?;
+        self.build_env = try initRunBuildEnv(ctx, .{
+            .source_dir_override = null,
+            .synthetic_default_app = null,
+            .max_threads = null,
+            .resolution_config = .{},
+            .enable_checked_cache = true,
+            .reporter = &reporter,
+            .specialization_strategy = .boxy,
+        });
+        const build_env = &self.build_env.?;
+        try discoverRunDependencies(ctx, build_env, self.glue_spec, self.glue_spec, &reporter);
+        self.units = try lowerRunUnits(ctx, build_env, tables, target, self.glue_spec, &reporter, false);
+        const units = &self.units.?;
+        const root_artifact = units.root_artifact;
+
+        const selected_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(ctx.gpa, root_artifact.root_requests.runtime_requests.items());
+        defer ctx.gpa.free(selected_roots);
+        const request = for (selected_roots) |root| {
+            if (std.mem.eql(u8, nativeEntrypointSymbolName(root_artifact, root), shim_symbols.roc_make_glue)) break root;
+        } else return self.notGlueSpec(&reporter, "its platform does not provide `" ++ shim_symbols.roc_make_glue ++ "`.");
+
+        self.imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
+        self.relation_artifacts = try build_env.collectRelationArtifactViews(ctx.gpa, root_artifact);
+        // Restored or built, the units leave this run no lowered program to
+        // read the entrypoint's layouts from; its host boundary commits them.
+        self.boundary = try lir.CheckedPipeline.BoxyEntrypointBoundary.init(
+            ctx.gpa,
+            .{ .root = check.CheckedArtifact.loweringViewWithRelations(root_artifact, self.relation_artifacts), .imports = self.imported_artifacts },
+            request,
+            base.target.TargetUsize.native,
+        );
+        const boundary = &self.boundary.?;
+        if (boundary.argLayouts().len != 1) return self.notGlueSpec(&reporter, "`" ++ shim_symbols.roc_make_glue ++ "` must take exactly one argument.");
+
+        reporter.begin("Unit Image Load");
+        const library = &units.library.?;
+        var hosted_names: std.ArrayList([]const u8) = .empty;
+        var seen_hosted = std.StringHashMap(void).init(ctx.arena);
+        for (library.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
+        for (units.hosted_symbols) |name| if (!(try seen_hosted.getOrPut(name)).found_existing) try hosted_names.append(ctx.arena, name);
+        try self.images.bindHostedStubs(ctx.arena, hosted_names.items);
+        // Every unit's dependencies are loaded before it: the builtins, then
+        // the rest after everything they depend on, then the root unit.
+        const order = try unitLoadOrder(ctx.gpa, build_env, library.artifacts);
+        defer ctx.gpa.free(order);
+        self.images.attachPool(units.pool_source.source());
+        for (order) |index| _ = try self.images.load(library.images[index], 0, &.{});
+        _ = try self.images.load(units.root_image.?, 0, &.{});
+        reporter.end();
+        reporter.finish();
+
+        const entry = self.images.exports.get(shim_symbols.roc_make_glue) orelse
+            base.invariant("roc glue invariant violated: the root unit's image exports no `{s}` wrapper", .{shim_symbols.roc_make_glue});
+        return .{
+            .entry = @ptrFromInt(entry.address),
+            .boundary = .{
+                .layouts = boundary.layouts(),
+                .schemas = &boundary.runtime_value_schemas,
+                .types_layout = boundary.argLayouts()[0],
+                .ret_layout = boundary.retLayout(),
+            },
+        };
+    }
+};
 
 fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
     // The glue spec accepts a local path, a bundle URL, or an installed
     // shorthand. An installed glue entry also carries the plugin object that
-    // was built with --opt=speed at install time, so it is loaded directly
-    // instead of compiling a plugin on the fly.
+    // was built specialized with --opt=speed at install time. It is already
+    // compiled, so `--opt` does not apply to it and it is loaded directly;
+    // only an explicit `--specialize=no` compiles the installed source.
     var glue_spec = args.glue_spec;
     var installed_plugin_path: ?[]const u8 = null;
-    const specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
+    var specialization_strategy = currentRuntimeSpecializationStrategy(args.specialization_strategy, args.opt);
     switch (install_store.classifySourceRef(args.glue_spec)) {
         .local_path => {},
         .url => glue_spec = (try resolveUrlBundle(ctx, args.glue_spec)).source_path,
@@ -18776,14 +19178,28 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
                 return error.InvalidArguments;
             }
             glue_spec = entry.paths.main_roc_path;
-            if (specialization_strategy == .lss) {
+            if ((args.specialization_strategy orelse .lss) == .lss) {
                 installed_plugin_path = entry.artifact_path;
+                specialization_strategy = .lss;
             }
         },
     }
     const platform_path = (try resolveSourceArg(ctx, args.platform_path, false)).path;
 
-    return glue.rocGlue(ctx.gpa, ctx.io.stderr(), ctx.io.stdout(), .{
+    // An installed plugin is the only generator considered for its shorthand.
+    var unit_generator: if (unit_image_tests_supported) ?UnitImageGlueGenerator else ?void = null;
+    defer if (comptime unit_image_tests_supported) if (unit_generator) |*generator| generator.deinit();
+    if (comptime unit_image_tests_supported) {
+        if (installed_plugin_path == null and unitImageGlueApplies(args.opt, args.no_cache, specialization_strategy)) {
+            unit_generator = UnitImageGlueGenerator.init(ctx, glue_spec);
+        }
+    }
+    const generator_source: ?glue.GeneratorSource = if (comptime unit_image_tests_supported)
+        (if (unit_generator) |*generator| generator.source() else null)
+    else
+        null;
+
+    glue.rocGlue(ctx.gpa, ctx.io.stderr(), ctx.io.stdout(), .{
         .glue_spec = glue_spec,
         .output_dir = args.output_dir,
         .platform_path = platform_path,
@@ -18791,6 +19207,7 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
         .specialization_strategy = specialization_strategy,
         .no_cache = args.no_cache,
         .installed_plugin_path = installed_plugin_path,
+        .generator = generator_source,
         .opt = switch (args.opt) {
             .dev => .dev,
             .size => .size,
@@ -18798,6 +19215,9 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
             .interpreter => unreachable, // the glue command's --opt accepts only dev, size, and speed
         },
     }, ctx.io.std_io) catch |err| {
+        if (comptime unit_image_tests_supported) {
+            if (unit_generator) |*generator| if (generator.failure) |failure| return failure;
+        }
         switch (err) {
             error.GluePluginStampMismatch, error.GluePluginUnavailable => if (installed_plugin_path != null) {
                 try ctx.io.stderr().print(
@@ -18821,6 +19241,9 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
         }
         return err;
     };
+    if (comptime unit_image_tests_supported) {
+        if (args.verbose) if (unit_generator) |*generator| try generator.printCacheStats();
+    }
 }
 
 /// Reads, parses, formats, and overwrites all Roc files at the given paths.
@@ -18874,17 +19297,17 @@ fn rocFormat(ctx: *CliCtx, args: cli_args.FormatArgs) CliMainError!void {
 
         elapsed = @as(u64, @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - timer_start_ns));
         if (unformatted_files.items.len > 0) {
-            try stdout.print("The following file(s) failed `roc fmt --check`:", .{});
+            try stdout.print("The following file(s) failed `roc fmt --check`:\n", .{});
             for (unformatted_files.items) |file_name| {
                 try stdout.print("    {f}\n", .{base.bidi.Display{ .bytes = try ctx.displayPath(file_name) }});
             }
-            try stdout.print("You can fix this with `roc fmt FILENAME.roc`.", .{});
+            try stdout.print("You can fix this with `roc fmt FILENAME.roc`.\n", .{});
             had_errors = true;
         } else if (failure_count == 0) {
             try stdout.print("All formatting valid.\n", .{});
         }
         if (failure_count > 0) {
-            try stdout.print("Failed to check {} files.", .{failure_count});
+            try stdout.print("Failed to check {} files.\n", .{failure_count});
             had_errors = true;
         }
     } else {
@@ -19254,6 +19677,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .str_append => "Str Append",
         .tag_reachability => "Tag Reachability",
         .reachable_procs_before_arc => "Reachable Procs",
+        .sink_pure => "Sink Pure",
         .frame_callables => "Frame Callables",
         .tail_drive => "Tail Drive",
         .reachable_procs_after_arc => "Reachable Procs After ARC",
@@ -19326,7 +19750,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .tag_reachability, .reachable_procs_before_arc => {
+            .erased_owner, .return_slot, .str_append, .tag_reachability, .reachable_procs_before_arc, .sink_pure => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },
@@ -20780,6 +21204,7 @@ fn checkFileWithBuildEnvPreserved(
     main_source_url: ?[]const u8,
     timings: bool,
     cache_config: CacheConfig,
+    specialization_strategy: base.SpecializationStrategy,
     max_threads: ?usize,
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
@@ -20799,8 +21224,7 @@ fn checkFileWithBuildEnvPreserved(
         .timings = timings,
         .resolution_config = resolution_config,
         .track_watch_inputs = track_watch_inputs,
-        // A check has no runtime consumer.
-        .specialization_strategy = .boxy,
+        .specialization_strategy = specialization_strategy,
         .source_dir_override = source_dir_override,
         .root_source_url = root_source_url,
         .main_source_url = main_source_url,
@@ -20832,6 +21256,7 @@ fn checkFileWithBuildEnv(
     main_source_url: ?[]const u8,
     timings: bool,
     cache_config: CacheConfig,
+    specialization_strategy: base.SpecializationStrategy,
     max_threads: ?usize,
     resolution_config: compile.package_resolution.Config,
     source_dir_override: ?[]const u8,
@@ -20847,8 +21272,7 @@ fn checkFileWithBuildEnv(
         .verbose_cache = cache_config.verbose,
         .timings = timings,
         .resolution_config = resolution_config,
-        // A check has no runtime consumer.
-        .specialization_strategy = .boxy,
+        .specialization_strategy = specialization_strategy,
         .source_dir_override = source_dir_override,
         .root_source_url = root_source_url,
         .main_source_url = main_source_url,
@@ -21021,6 +21445,7 @@ fn rocCheckDefaultApp(
         null,
         args.timings,
         cache_config,
+        args.specialization_strategy orelse .boxy,
         args.max_threads,
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
@@ -21067,6 +21492,7 @@ fn rocCheckDefaultAppPreserved(
         null,
         args.timings,
         cache_config,
+        args.specialization_strategy orelse .boxy,
         args.max_threads,
         resolutionConfigFromLimits(args.resolve_limits),
         original_source_dir,
@@ -21175,6 +21601,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             args.main_source_url,
             args.timings,
             cache_config,
+            args.specialization_strategy orelse .boxy,
             args.max_threads,
             resolutionConfigFromLimits(args.resolve_limits),
             null,
@@ -21215,6 +21642,7 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             args.main_source_url,
             args.timings,
             cache_config,
+            args.specialization_strategy orelse .boxy,
             args.max_threads,
             resolutionConfigFromLimits(args.resolve_limits),
             null,
@@ -21614,6 +22042,7 @@ fn bumpCheckSide(
         null,
         false,
         cache_config,
+        .boxy,
         null,
         resolutionConfigFromLimits(args.resolve_limits),
         null,
@@ -22166,6 +22595,7 @@ fn rocDocs(ctx: *CliCtx, args_in: cli_args.DocsArgs) CliMainError!void {
         args.main_source_url,
         false,
         cache_config,
+        .boxy,
         null, // max_threads: use default (single-threaded for now)
         resolutionConfigFromLimits(args.resolve_limits),
         null,

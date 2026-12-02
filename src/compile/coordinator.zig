@@ -672,13 +672,20 @@ pub const ModuleState = struct {
     /// borrowed from that entry, which the module's checked artifact keeps
     /// alive. Evaluation that reopens the module continues from them.
     cached_reports: check.CheckedReports = .{},
-    /// Minimum dependency depth from root
+    /// Minimum dependency depth from root, or `unreached_depth` while no
+    /// module the root reaches imports it.
     depth: u32,
     /// Accumulated compile time for this module (parse + canonicalize + type-check)
     compile_time_ns: u64,
     /// Time this build spent type checking this module and publishing its
     /// checked artifact, excluding compile-time evaluation run inside the check.
     type_check_ns: u64 = 0,
+
+    /// The `depth` of a module the root does not reach: deeper than every
+    /// reached module, so ordering by depth puts it last and a smaller depth
+    /// always replaces it. Relaxing through it saturates (`+|`), so it never
+    /// lowers a depth.
+    pub const unreached_depth: u32 = std.math.maxInt(u32);
 
     pub fn init(name: []const u8, qualified_name: []const u8, path: []const u8) ModuleState {
         return .{
@@ -694,7 +701,7 @@ pub const ModuleState = struct {
             .dependents = std.ArrayList(ModuleId).empty,
             .external_dependents = std.ArrayList(ModuleRef).empty,
             .reports = std.ArrayList(Report).empty,
-            .depth = std.math.maxInt(u32),
+            .depth = unreached_depth,
             .compile_time_ns = 0,
         };
     }
@@ -1422,12 +1429,14 @@ pub const BoxyObjectLowering = struct {
 /// can have one (design.md "Caching Under `.boxy`"). A module can have an
 /// object once every compile-time root of its own is complete: the object
 /// restores their stored values, which the other objects of a link read
-/// through it. Its unit lowers once its imports' units are done, since its
-/// calls compile against their export interfaces. The units run on the
-/// post-check executor in their own session, alongside checking, the
-/// compile-time evaluations, and one another; a module's evaluation waits
-/// only for the objects of its import closure, and `roc build` links the
-/// objects this compilation built or restored without restoring them again.
+/// through it. Its unit lowers once the units of its dependencies are done
+/// (`Coordinator.unitDependencyKeys`: its imports, and every module its
+/// lowering sees outside its import closure), since its calls compile
+/// against their export interfaces. The units run on the post-check
+/// executor in their own session, alongside checking, the compile-time
+/// evaluations, and one another; a module's evaluation waits only for the
+/// objects of its dependency closure, and `roc build` links the objects
+/// this compilation built or restored without restoring them again.
 const BoxyObjects = struct {
     coordinator: *Coordinator,
     function_cache: @import("boxy_function_units.zig").Cache,
@@ -1442,11 +1451,12 @@ const BoxyObjects = struct {
     records: std.AutoHashMapUnmanaged([32]u8, Record) = .empty,
     /// The units offered and not yet known, by module.
     units: std.AutoHashMapUnmanaged([32]u8, *UnitTask) = .empty,
-    /// The units waiting for each module's object: its importers among the
-    /// units whose imports are not all known. Keep the checked artifact, not
-    /// its task: another import may rule the task out before this one settles.
+    /// The units waiting for each module's object: its dependents among the
+    /// units whose dependencies are not all known. Keep the checked artifact,
+    /// not its task: another dependency may rule the task out before this one
+    /// settles.
     waiting: std.AutoHashMapUnmanaged([32]u8, std.ArrayList(*const Artifact)) = .empty,
-    /// Units whose imports are all known, not submitted yet.
+    /// Units whose dependencies are all known, not submitted yet.
     ready: std.ArrayList(*UnitTask) = .empty,
     /// The compile-time programs the evaluation asked to build, not
     /// submitted yet (`BoxyObjectSource.submit`).
@@ -1460,6 +1470,9 @@ const BoxyObjects = struct {
     unbound_hosted: std.ArrayList(*const Artifact) = .empty,
     /// Settled program inputs for this naming epoch (`closureKnown`).
     closures_known: std.AutoHashMapUnmanaged([32]u8, enum { objects, shared }) = .empty,
+    /// Each module's dependencies (`Coordinator.unitDependencyKeys`), a
+    /// function of its checked module and its imports', owned by `arena`.
+    dependencies: std.AutoHashMapUnmanaged([32]u8, []const [32]u8) = .empty,
     /// Completed immutable import closures, owned by `arena` for this naming epoch.
     object_sets: std.AutoHashMapUnmanaged([32]u8, eval.CompileTimeFinalization.BoxyObjectSet) = .empty,
     /// The pieces of every object recorded with its pieces, kept for the
@@ -1546,6 +1559,7 @@ const BoxyObjects = struct {
         self.program_completions.deinit(gpa);
         self.unbound_hosted.deinit(gpa);
         self.closures_known.deinit(gpa);
+        self.dependencies.deinit(gpa);
         self.object_sets.deinit(gpa);
         for (self.owned_pieces.items) |pieces| {
             pieces.deinit();
@@ -1614,7 +1628,8 @@ const BoxyObjects = struct {
         return known;
     }
 
-    /// The objects of `module`'s import closure, imports first, for the
+    /// The objects of `module`'s dependency closure
+    /// (`Coordinator.unitDependencyKeys`), dependencies first, for the
     /// compile-time program evaluating `module`'s roots, once `objectsReady`
     /// found them known.
     fn objectSet(context: *anyopaque, module: *const Artifact) Error!?eval.CompileTimeFinalization.BoxyObjectSet {
@@ -1626,8 +1641,9 @@ const BoxyObjects = struct {
         defer visited.deinit(self.coordinator.gpa);
         const builtin_artifact = &self.coordinator.builtin_modules.checked_artifact;
         if (!try self.visit(builtin_artifact, &visited, &ordered)) return null;
-        for (module.direct_import_module_keys.items()) |key| {
-            const imported = self.coordinator.checkedArtifactByKey(key.digest()) orelse return null;
+        const dependency_keys = try self.dependenciesOf(module);
+        for (dependency_keys) |key| {
+            const imported = self.coordinator.checkedArtifactByKey(.{ .bytes = key }) orelse return null;
             if (!try self.visit(imported, &visited, &ordered)) return null;
         }
         const result = eval.CompileTimeFinalization.BoxyObjectSet{
@@ -1699,8 +1715,9 @@ const BoxyObjects = struct {
         return all.items;
     }
 
-    /// Append the known objects of `artifact` and its imports to `ordered`,
-    /// imports first. False when one has no object of its own.
+    /// Append the known objects of `artifact` and its dependencies
+    /// (`Coordinator.unitDependencyKeys`) to `ordered`, dependencies first.
+    /// False when one has no object of its own.
     fn visit(self: *BoxyObjects, artifact: *const Artifact, visited: *std.AutoHashMapUnmanaged([32]u8, *const Artifact), ordered: *std.ArrayList(Object)) Error!bool {
         const gpa = self.coordinator.gpa;
         const entry = try visited.getOrPut(gpa, artifact.key.bytes);
@@ -1708,8 +1725,9 @@ const BoxyObjects = struct {
         entry.value_ptr.* = artifact;
         const known = self.records.get(artifact.key.bytes) orelse Coordinator.coordinatorInvariant("a compile-time program's import closure was not known when its objects were gathered", .{});
         const object = known.object orelse return false;
-        for (artifact.direct_import_module_keys.items()) |key| {
-            const imported = self.coordinator.checkedArtifactByKey(key.digest()) orelse return false;
+        const dependency_keys = try self.dependenciesOf(artifact);
+        for (dependency_keys) |key| {
+            const imported = self.coordinator.checkedArtifactByKey(.{ .bytes = key }) orelse return false;
             if (!try self.visit(imported, visited, ordered)) return false;
         }
         try ordered.append(self.arena.allocator(), object);
@@ -1723,14 +1741,16 @@ const BoxyObjects = struct {
         return if (known.object != null) .available else .unavailable;
     }
 
-    /// A standalone object implies its imports have objects too. Only direct
-    /// inputs (including Builtin) need checking. One negative record selects
-    /// shared lowering even if another input is still pending.
+    /// A standalone object implies its dependencies have objects too. Only
+    /// the module's own dependencies (`Coordinator.unitDependencyKeys`,
+    /// with Builtin) need checking. One negative record selects shared
+    /// lowering even if another input is still pending.
     fn closureKnown(self: *BoxyObjects, module: *const Artifact) Allocator.Error!bool {
         var inputs = self.availability(self.coordinator.builtin_modules.checked_artifact.key.bytes);
-        for (module.direct_import_module_keys.items()) |key| {
+        const dependency_keys = try self.dependenciesOf(module);
+        for (dependency_keys) |key| {
             if (inputs == .unavailable) break;
-            switch (self.availability(key.bytes)) {
+            switch (self.availability(key)) {
                 .available => {},
                 .pending => inputs = .pending,
                 .unavailable => inputs = .unavailable,
@@ -1902,7 +1922,7 @@ const BoxyObjects = struct {
         objects: *BoxyObjects,
         artifact: *const Artifact,
         prepared: Prepared,
-        /// The imports whose objects are not known yet.
+        /// The dependencies whose objects are not known yet.
         remaining: u32,
         outcome: union(enum) { pending, failed: Error, done: boxy_unit.Built } = .pending,
         /// Under detailed timing, when the unit was offered and when its
@@ -1940,9 +1960,10 @@ const BoxyObjects = struct {
         }
     };
 
-    /// Build `artifact`'s object once its imports' are known, if it can have
-    /// one now. A module that cannot have one yet is offered again when it
-    /// can; one that never can is known to have none.
+    /// Build `artifact`'s object once its dependencies' are known
+    /// (`Coordinator.unitDependencyKeys`), if it can have one now. A module
+    /// that cannot have one yet is offered again when it can; one that never
+    /// can is known to have none.
     fn offer(self: *BoxyObjects, artifact: *const Artifact) Error!void {
         const gpa = self.coordinator.gpa;
         if (self.records.contains(artifact.key.bytes) or self.units.contains(artifact.key.bytes)) return;
@@ -1958,15 +1979,16 @@ const BoxyObjects = struct {
         }
         const offered_ns = lir.CheckedPipeline.Timing.startDetail(self.lowering.config.timing);
         var remaining: u32 = 0;
-        for (artifact.direct_import_module_keys.items()) |key| {
-            const imported = self.checkedImport(key);
+        const dependency_keys = try self.dependenciesOf(artifact);
+        for (dependency_keys) |key| {
+            const imported = self.checkedDependency(key);
             try self.offer(imported);
-            switch (self.availability(key.bytes)) {
+            switch (self.availability(key)) {
                 .available => continue,
                 .unavailable => return self.noObject(artifact),
                 .pending => {},
             }
-            const waiting = try self.waiting.getOrPut(gpa, key.bytes);
+            const waiting = try self.waiting.getOrPut(gpa, key);
             if (!waiting.found_existing) waiting.value_ptr.* = .empty;
             try waiting.value_ptr.append(gpa, artifact);
             remaining += 1;
@@ -1987,17 +2009,31 @@ const BoxyObjects = struct {
         try self.submitReady();
     }
 
-    /// Offer the import closure of `module`, which the compile-time program
-    /// evaluating its roots runs against.
+    /// Offer the dependency closure of `module`, which the compile-time
+    /// program evaluating its roots runs against.
     fn offerClosure(self: *BoxyObjects, module: *const Artifact) Error!void {
         try self.offer(&self.coordinator.builtin_modules.checked_artifact);
-        for (module.direct_import_module_keys.items()) |key| {
-            try self.offer(self.checkedImport(key));
+        const dependency_keys = try self.dependenciesOf(module);
+        for (dependency_keys) |key| {
+            try self.offer(self.checkedDependency(key));
         }
     }
 
-    fn checkedImport(self: *BoxyObjects, key: CheckedArtifact.CheckedModuleArtifactKey) *const Artifact {
-        return self.coordinator.checkedArtifactByKey(key.digest()) orelse Coordinator.coordinatorInvariant("a Boxy unit references an unpublished checked import", .{});
+    /// `artifact`'s dependencies (`Coordinator.unitDependencyKeys`),
+    /// computed once.
+    fn dependenciesOf(self: *BoxyObjects, artifact: *const Artifact) Allocator.Error![]const [32]u8 {
+        if (self.dependencies.get(artifact.key.bytes)) |known| return known;
+        const gpa = self.coordinator.gpa;
+        const keys = try self.coordinator.unitDependencyKeys(gpa, artifact);
+        defer gpa.free(keys);
+        try self.dependencies.ensureUnusedCapacity(gpa, 1);
+        const kept = try self.arena.allocator().dupe([32]u8, keys);
+        self.dependencies.putAssumeCapacity(artifact.key.bytes, kept);
+        return kept;
+    }
+
+    fn checkedDependency(self: *BoxyObjects, key: [32]u8) *const Artifact {
+        return self.coordinator.checkedArtifactByKey(.{ .bytes = key }) orelse Coordinator.coordinatorInvariant("a Boxy unit references an unpublished checked module", .{});
     }
 
     /// Whether this compilation links `artifact`'s object as the scheduler
@@ -2339,9 +2375,9 @@ pub const Coordinator = struct {
     /// evaluation of this compilation completes.
     early_reports: EarlyReportDestinations = .{},
     debug_observer: ?eval.CompileTimeFinalization.DebugObserver = null,
-    /// Instrumentation only: reads each `.boxy` compile-time program the
+    /// Instrumentation only: reads each compile-time program the
     /// compilation lowers.
-    boxy_program_observer: ?eval.CompileTimeFinalization.BoxyProgramObserver = null,
+    compile_time_program_observer: ?eval.CompileTimeFinalization.CompileTimeProgramObserver = null,
     /// Keep compile-time evaluation artifacts so tests can compare them
     /// with the code emitted by a build.
     keep_compile_time_artifacts: bool = false,
@@ -3055,6 +3091,50 @@ pub const Coordinator = struct {
         }
 
         return try views.toOwnedSlice(allocator);
+    }
+
+    /// The modules whose objects `artifact`'s unit, and a compile-time
+    /// program of its roots, are built against directly (design.md
+    /// "Per-Module Output"), by checked key, each once: its direct imports,
+    /// and every other module its lowering sees
+    /// (`collectImportedArtifactViews`) that its import closure does not
+    /// hold. A lowering names workers only of modules it sees, and a seen
+    /// module of the import closure is a dependency of a dependency, which
+    /// every user of this set already waits for. A module sees a module
+    /// outside its import closure when a type reaches it without an import:
+    /// an app's entrypoint takes its platform's requirement types, so the
+    /// app's lowering names the workers of the modules declaring them. The
+    /// caller owns the result.
+    pub fn unitDependencyKeys(
+        self: *Coordinator,
+        allocator: Allocator,
+        artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    ) Allocator.Error![]const [32]u8 {
+        var keys = std.ArrayList([32]u8).empty;
+        errdefer keys.deinit(allocator);
+        var import_closure = std.AutoHashMapUnmanaged([32]u8, void).empty;
+        defer import_closure.deinit(allocator);
+        var pending = std.ArrayList([32]u8).empty;
+        defer pending.deinit(allocator);
+        for (artifact.direct_import_module_keys.items()) |key| {
+            if ((try import_closure.getOrPut(allocator, key.bytes)).found_existing) continue;
+            try keys.append(allocator, key.bytes);
+            try pending.append(allocator, key.bytes);
+        }
+        while (pending.pop()) |key| {
+            const imported = self.checkedArtifactByKey(.{ .bytes = key }) orelse base.invariant("compile.coordinator missing direct dependency checked artifact", .{});
+            for (imported.direct_import_module_keys.items()) |next| {
+                if ((try import_closure.getOrPut(allocator, next.bytes)).found_existing) continue;
+                try pending.append(allocator, next.bytes);
+            }
+        }
+        for (artifact.lowering_visibility.module_ids.items()) |key| {
+            if (std.mem.eql(u8, &key.bytes, &artifact.key.bytes)) continue;
+            if (rootRelationContainsArtifact(artifact, key)) continue;
+            if ((try import_closure.getOrPut(allocator, key.bytes)).found_existing) continue;
+            try keys.append(allocator, key.bytes);
+        }
+        return try keys.toOwnedSlice(allocator);
     }
 
     fn collectTypecheckAvailableArtifactViewsSeeded(
@@ -4054,7 +4134,7 @@ pub const Coordinator = struct {
         options.discovery_roots = .{ .requests = discovery_requests.items, .source_modules = discovery_sources.items };
         options.defer_debug_replay = !replay_cached_debug;
         options.debug_observer = self.debug_observer;
-        options.boxy_program_observer = self.boxy_program_observer;
+        options.compile_time_program_observer = self.compile_time_program_observer;
         var runtime_target: ?lir.CheckedPipeline.TargetConfig = if (self.runtime_lowering) |config| config.target else null;
         // An explicitly empty test execution subset has no runtime consumer.
         // Checking still finalizes every pending compile-time obligation.
@@ -4312,7 +4392,7 @@ pub const Coordinator = struct {
         options.cancel_request = self.cancel_request;
         options.value_form_roots = self.value_form_roots;
         options.debug_observer = self.debug_observer;
-        options.boxy_program_observer = self.boxy_program_observer;
+        options.compile_time_program_observer = self.compile_time_program_observer;
         options.unfinalized_reports = .{ .context = &self.early_reports, .module = EarlyReportDestinations.module };
         self.early_evaluation = try eval.CompileTimeFinalization.EarlyEvaluation.create(self.gpa, options);
         // The modules checked before every module was known.
@@ -5223,6 +5303,19 @@ pub const Coordinator = struct {
     }
 
     /// The digests of every checked module of this compilation, its link.
+    /// Register the constant store of every checked module of this build
+    /// with `index`, the images a link's constant pool places (design.md
+    /// "Constant Pool").
+    pub fn registerConstStores(self: *Coordinator, index: *check.ConstStore.ImageIndex) Allocator.Error!void {
+        try index.addStore(&self.builtin_modules.checked_artifact.const_store);
+        var packages = self.packages.iterator();
+        while (packages.next()) |package| {
+            for (package.value_ptr.*.modules.items) |*mod| {
+                if (mod.checkedArtifact()) |artifact| try index.addStore(&artifact.const_store);
+            }
+        }
+    }
+
     pub fn boxyLinkDigests(self: *Coordinator) Allocator.Error!boxy_interface.Digests {
         var artifacts = std.ArrayList(*const CheckedModuleArtifact).empty;
         defer artifacts.deinit(self.gpa);
@@ -6792,7 +6885,7 @@ pub const Coordinator = struct {
             errdefer scope.deinit();
             const context = try task_payload_alloc.create(checked_cache_entry.Context);
             const requirement_owner = if (platform_surface) |surface| scope.ordinal(surface.env.contentIdentityHash().?.*) else null;
-            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types) };
+            const key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = checkedEntryKey(CheckedArtifact.typingCacheKeyFromModuleEnv(mod.moduleEnv().?, scope.digest(), requirement_owner, explicit_roots, mod.validation, canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version), missing_public_types), self.specialization_strategy) };
             context.* = .{ .allocator = task_payload_alloc, .key = key, .scope = scope, .owner_envs = owner_envs, .manager = manager, .entries_dir = self.cache_entry_dirs.checked orelse "" };
             typing_context = context;
             mod.typing_storage_key = key;
@@ -8441,6 +8534,7 @@ pub const Coordinator = struct {
                 checking_arena = arena;
                 checking_outcome = try check.CheckedReports.captureChecking(arena.allocator(), &typecheck_output.checker);
             }
+            try typecheck_output.checker.problems.releaseUnusedCapacity();
             const state = try result_alloc.create(messages.PendingEvaluationState);
             state.* = .{
                 .allocator = result_alloc,
@@ -9050,9 +9144,7 @@ fn compileAppRootIdentityExpecting(
             if (!std.mem.eql(u8, root.canonical_names.exportNameText(entry.source_name), expected.name)) continue;
             const state = root.const_templates.get(entry.value.const_ref).state;
             try std.testing.expect(state == .stored_const);
-            var value = root.const_store.get(state.stored_const.node);
-            while (value == .nominal) value = root.const_store.get(value.nominal.backing);
-            std.testing.expectEqual(expected.value, value.scalar.i64) catch return error.TestUnexpectedResult;
+            std.testing.expectEqual(expected.value, testStoredI64(root, state.stored_const.node)) catch return error.TestUnexpectedResult;
             found = true;
         }
         try std.testing.expect(found);
@@ -9071,7 +9163,7 @@ fn compileAppRootIdentityExpecting(
     }
     var direct_required_call_count: usize = 0;
     for (root.resolved_value_refs.call_direct_targets.items()) |call| {
-        if (root.resolved_value_refs.records.items()[@backingInt(call.target)].ref == .platform_required_proc) {
+        if (root.resolved_value_refs.ref(call.target) == .platform_required_proc) {
             direct_required_call_count += 1;
         }
     }
@@ -9590,6 +9682,18 @@ fn compileForReuse(allocator: Allocator, cache_dir: []const u8, app_path: []cons
     return compileForReuseWithStrategy(allocator, cache_dir, app_path, null, .lss);
 }
 
+/// The key a checked module's cache entry is filed under: its typing
+/// inputs and the strategy whose compile-time evaluators stored its values.
+/// A stored image is at the layouts of the strategy that wrote it, so each
+/// strategy files its own entry (design.md "Stored Images").
+fn checkedEntryKey(typing_key: [32]u8, strategy: base.SpecializationStrategy) [32]u8 {
+    var hasher = base.Sha256.init(.{});
+    hasher.update("roc.checked-entry.v1");
+    hasher.update(&typing_key);
+    hasher.update(@tagName(strategy));
+    return hasher.finalResult();
+}
+
 fn compileForReuseWithStrategy(allocator: Allocator, cache_dir: []const u8, app_path: []const u8, runtime: ?lir.CheckedPipeline.TargetConfig, strategy: base.SpecializationStrategy) CheckedModuleCacheRunError!ReuseRun {
     var stderr_capture: StderrCapture = .{ .allocator = allocator };
     defer stderr_capture.bytes.deinit(allocator);
@@ -9644,15 +9748,10 @@ fn compileForReuseWithStrategy(allocator: Allocator, cache_dir: []const u8, app_
             .def => |def| def,
             .hoisted, .expr, .statement, .required_binding, .literal, .literal_argument => continue,
         };
-        const pattern = env.store.getPattern(env.store.getDef(def).pattern);
-        if (pattern != .assign) continue;
-        try names.append(allocator, try allocator.dupe(u8, env.getIdent(pattern.assign.ident)));
+        const pattern = env.store.patternAs(env.store.getDef(def).pattern, .assign) orelse continue;
+        try names.append(allocator, try allocator.dupe(u8, env.getIdent(pattern.ident)));
         var stored: ?i64 = null;
-        if (root.payload == .const_node) {
-            var node = app.const_store.get(root.payload.const_node);
-            while (node == .nominal) node = app.const_store.get(node.nominal.backing);
-            if (node == .scalar and node.scalar == .i64) stored = node.scalar.i64;
-        }
+        if (root.payload == .const_node) stored = testStoredI64(app, root.payload.const_node);
         try values.append(allocator, stored);
     }
     const stderr = try stderr_capture.bytes.toOwnedSlice(allocator);
@@ -9667,7 +9766,7 @@ fn compileForReuseWithStrategy(allocator: Allocator, cache_dir: []const u8, app_
     };
 }
 
-test "a warm build that demands another strategy's roots reopens the loaded artifact in place" {
+test "each strategy files its own checked entry, so a build under the other strategy checks cold" {
     if (is_freestanding) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9691,23 +9790,27 @@ test "a warm build that demands another strategy's roots reopens the loaded arti
     try std.testing.expectEqual(@as(?i64, 42), lss.value("answer"));
     try std.testing.expect(!lss.app_reopened);
 
-    // The Boxy build loads the entry the LSS build stored, which lacks the
-    // Boxy form of `add_one`, so it reopens the artifact: the root column is
-    // written where it was loaded, and the result matches a cold build.
-    var reopened = try compileForReuseWithStrategy(allocator, cache, app, null, .boxy);
-    defer reopened.deinit(allocator);
-    try std.testing.expect(reopened.app_reopened);
-    try std.testing.expect(reopened.app_roots_borrowed);
+    // A stored image is at the layouts of the strategy that wrote it, so
+    // the Boxy build finds no entry of its own in the cache the LSS build
+    // filled: it checks the module cold, reopening nothing, and matches a
+    // build with an empty cache.
+    var boxy = try compileForReuseWithStrategy(allocator, cache, app, null, .boxy);
+    defer boxy.deinit(allocator);
+    try std.testing.expect(!boxy.app_reopened);
     var cold = try compileForReuseWithStrategy(allocator, cold_cache, app, null, .boxy);
     defer cold.deinit(allocator);
-    try std.testing.expectEqual(cold.value("answer"), reopened.value("answer"));
-    try std.testing.expectEqualStrings(cold.stderr, reopened.stderr);
+    try std.testing.expectEqual(cold.value("answer"), boxy.value("answer"));
+    try std.testing.expectEqualStrings(cold.stderr, boxy.stderr);
 
-    // The entry the reopened build stored again holds both forms.
-    var warm = try compileForReuseWithStrategy(allocator, cache, app, null, .boxy);
-    defer warm.deinit(allocator);
-    try std.testing.expect(!warm.app_reopened);
-    try std.testing.expectEqual(cold.value("answer"), warm.value("answer"));
+    // Each strategy's warm build reads its own entry.
+    var warm_boxy = try compileForReuseWithStrategy(allocator, cache, app, null, .boxy);
+    defer warm_boxy.deinit(allocator);
+    try std.testing.expect(!warm_boxy.app_reopened);
+    try std.testing.expectEqual(cold.value("answer"), warm_boxy.value("answer"));
+    var warm_lss = try compileForReuseWithStrategy(allocator, cache, app, null, .lss);
+    defer warm_lss.deinit(allocator);
+    try std.testing.expect(!warm_lss.app_reopened);
+    try std.testing.expectEqual(lss.value("answer"), warm_lss.value("answer"));
 }
 
 const reuse_platform =
@@ -9780,7 +9883,7 @@ fn stagedEntryRuntimeLines(
     for (0..store.cfStmtCount()) |index| {
         const loc = store.stmtLoc(@fromBackingInt(@as(u32, @intCast(index))));
         if (!loc.hasLocation()) continue;
-        if (!std.mem.eql(u8, store.sourceFileName(loc.file), app_env.module_name)) continue;
+        if (!std.mem.eql(u8, store.sourceFileName(loc.fileIndex()), app_env.module_name)) continue;
         try lines.append(allocator, loc.line);
     }
     return try lines.toOwnedSlice(allocator);
@@ -10145,8 +10248,8 @@ test "app artifact records platform requirement solutions from checking" {
     try std.testing.expectEqualStrings("prog", app_artifact.canonical_names.exportNameText(top_level.source_name));
 
     // The solved requirement type is the record the app provided.
-    const solved_payload = app_artifact.checked_types.payload(solution.solved_root);
-    try std.testing.expect(solved_payload == .record);
+    const solved_payload_kind = app_artifact.checked_types.payloadTag(solution.solved_root);
+    try std.testing.expect(solved_payload_kind == .record);
 
     // Exactly one identity variable (the for-clause `model`), solved to the
     // app's `Model` alias.
@@ -10459,8 +10562,8 @@ test "platform requirement relation specializes identity reached through app ali
     try std.testing.expectEqual(@as(usize, 1), relations.len);
 
     const relation = relations[0];
-    const payload = platform_artifact.checked_types.payload(relation.requested_source_ty_payload);
-    try std.testing.expect(payload != .pending);
+    const payload_kind = platform_artifact.checked_types.payloadTag(relation.requested_source_ty_payload);
+    try std.testing.expect(payload_kind != .pending);
 }
 
 test "diagnostic-only mode publishes the platform root during checking" {
@@ -11025,7 +11128,7 @@ fn hashExhaustivenessSitesForView(
         hashOptionalU32IntoSha256(hasher, if (site.checked_expr.get()) |expr| @backingInt(expr) else null);
         hashOptionalU32IntoSha256(hasher, if (site.checked_pattern.get()) |pattern| @backingInt(pattern) else null);
         hashExhaustivenessOwnerIntoSha256(hasher, site.owner);
-        hashExhaustivenessPolicyIntoSha256(hasher, site.policy);
+        hashExhaustivenessPolicyIntoSha256(hasher, view.exhaustiveness_sites, site.policy);
     }
 }
 
@@ -11060,12 +11163,15 @@ fn hashExhaustivenessOwnerIntoSha256(
 
 fn hashExhaustivenessPolicyIntoSha256(
     hasher: *base.Sha256,
+    sites: *const check.CheckedArtifact.CheckedExhaustivenessSiteTable,
     policy: check.CheckedArtifact.ExhaustivenessResolutionPolicy,
 ) void {
     switch (policy) {
-        .compile_time_replaced_by_root => |root| {
+        .compile_time_replaced_by_roots => |span| {
+            const roots = sites.replacingRoots(span);
             hashU32IntoSha256(hasher, 0);
-            hashU32IntoSha256(hasher, @backingInt(root));
+            hashU32IntoSha256(hasher, @intCast(roots.len));
+            for (roots) |root| hashU32IntoSha256(hasher, @backingInt(root));
         },
         .compile_time_only => hashU32IntoSha256(hasher, 1),
         .runtime_reachable => hashU32IntoSha256(hasher, 2),
@@ -13948,20 +14054,23 @@ test "shared CTFE and runtime requests specialize once per evaluation across wor
             try coord.finishCheckedProgram(.none);
             try std.testing.expect(!coord.hasUserErrors());
             const session = &coord.program_session.?;
-            // The `.boxy` evaluator completed `answer` before the Solved
-            // program was specialized, so that program restores the stored
-            // value and is specialized once, and the runtime consumer
-            // continues it: it registers no literal root.
-            try std.testing.expect(session.runtime_stages == .evaluation);
+            // The Solved program evaluates the pending `answer`, so the
+            // runtime consumer continues a program specialized once more from
+            // the stored value, which registers no literal root: one
+            // specialization for the evaluation and one for the runtime
+            // program, whatever the workers and target width.
+            try std.testing.expect(session.runtime_stages == .respecialized);
+            try std.testing.expect(session.runtime_stages.respecialized == null);
             const stage_count: u32 = if (session.completed) |*completed| @intCast(completed.programs().len) else 0;
+            try std.testing.expect(stage_count != 0);
             try std.testing.expect(session.runtime_prepared != null);
-            try std.testing.expectEqual(@as(u32, 1), metrics.monotype_runs);
-            try std.testing.expectEqual(@as(u32, 1), metrics.solved_runs);
+            try std.testing.expectEqual(@as(u32, 2), metrics.monotype_runs);
+            try std.testing.expectEqual(@as(u32, 2), metrics.solved_runs);
             try std.testing.expectEqual(stage_count, metrics.lir_continuations);
             var runtime = try session.takeRuntime(allocator, requests, target);
             defer runtime.deinit();
-            try std.testing.expectEqual(@as(u32, 1), metrics.monotype_runs);
-            try std.testing.expectEqual(@as(u32, 1), metrics.solved_runs);
+            try std.testing.expectEqual(@as(u32, 2), metrics.monotype_runs);
+            try std.testing.expectEqual(@as(u32, 2), metrics.solved_runs);
             try std.testing.expectEqual(stage_count + 1, metrics.lir_continuations);
             try std.testing.expectEqual(@as(usize, 1), runtime.lir_result.root_procs.items.len);
             // The runtime consumer lowers its own continuation, where the
@@ -14599,8 +14708,8 @@ test "Boxy checked constants share across checkouts and survive unrelated applic
             const root_id = root: for (artifact.compile_time_roots.roots.items()) |root| {
                 if (root.source != .def) continue;
                 const env = artifact.moduleEnvConst();
-                const pattern = env.store.getPattern(env.store.getDef(root.source.def).pattern);
-                if (pattern == .assign and std.mem.eql(u8, env.getIdent(pattern.assign.ident), "count")) break :root root.id;
+                const pattern = env.store.patternAs(env.store.getDef(root.source.def).pattern, .assign);
+                if (pattern != null and std.mem.eql(u8, env.getIdent(pattern.?.ident), "count")) break :root root.id;
             } else return error.TestUnexpectedResult;
             const cached = artifact.module_env == .cached_entry;
             const stored = artifact.compile_time_roots.root(root_id).payload == .const_node;
@@ -14608,9 +14717,8 @@ test "Boxy checked constants share across checkouts and survive unrelated applic
             try std.testing.expect(!coord.hasUserErrors());
             const root = artifact.compile_time_roots.root(root_id);
             try std.testing.expect(root.payload == .const_node);
-            const node = artifact.const_store.get(root.payload.const_node);
-            try std.testing.expect(node == .scalar and node.scalar == .i64);
-            return .{ .key = artifact.key.bytes, .cached = cached, .stored_before_evaluation = stored, .value = node.scalar.i64 };
+            const value = testStoredI64(artifact, root.payload.const_node) orelse return error.TestUnexpectedResult;
+            return .{ .key = artifact.key.bytes, .cached = cached, .stored_before_evaluation = stored, .value = value };
         }
     };
     const first_path = try tmp.dir.realPathFileAlloc(std.testing.io, "checkout-a/app.roc", gpa);
@@ -14767,10 +14875,20 @@ fn runCheckOnly(
     const app = try Named.artifact(&coord, "app");
     for (app.compile_time_roots.roots.items()) |root| {
         if (root.payload != .const_node) continue;
-        const node = app.const_store.get(root.payload.const_node);
-        if (node == .scalar and node.scalar == .i64) result.answer = node.scalar.i64;
+        if (testStoredI64(app, root.payload.const_node)) |answer| result.answer = answer;
     }
     return result;
+}
+
+/// The `I64` a test's stored constant `node` of `artifact` holds, or null
+/// when it holds another value.
+fn testStoredI64(artifact: *const CheckedModuleArtifact, node: CheckedArtifact.ConstNodeId) ?i64 {
+    const image = artifact.const_store.imageOf(node) orelse return null;
+    const literal = artifact.const_store.imageLiteral(image) orelse return null;
+    return switch (literal) {
+        .scalar => |scalar| if (scalar == .i64) scalar.i64 else null,
+        .tag, .str => null,
+    };
 }
 
 /// The cache files under `parent`'s `cache`, by file name, with their bytes.
@@ -14980,8 +15098,7 @@ fn runEditLoop(allocator: Allocator, path: []const u8, cache: []const u8) CheckO
     const app = try Named.artifact(&coord, "app");
     for (app.compile_time_roots.roots.items()) |root| {
         if (root.payload != .const_node) continue;
-        const node = app.const_store.get(root.payload.const_node);
-        if (node == .scalar and node.scalar == .i64) result.answer = node.scalar.i64;
+        if (testStoredI64(app, root.payload.const_node)) |answer| result.answer = answer;
     }
     return result;
 }
@@ -15204,6 +15321,7 @@ test "Boxy object record reservation OOM releases the transferred unit" {
             .rc_ret_borrowed = false,
             .rc_ret_unique = false,
             .may_leave_pending = false,
+            .tail_carry = false,
             .rc_ret_conditions = &.{ 3, 9 },
             .table_needs = "needs",
         }},
