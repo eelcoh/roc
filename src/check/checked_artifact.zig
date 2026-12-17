@@ -1339,6 +1339,10 @@ pub const RootRequestTable = struct {
             provided_exports,
             top_level_values,
             top_level_procedure_bindings,
+            callable_eval_templates,
+            entry_wrappers,
+            template_root_evidence,
+            platform_solutions,
             platform_app_relation,
             platform_required_declarations,
             validation,
@@ -2489,6 +2493,10 @@ fn appendPublishedEntrypointRoots(
     provided_exports: *const ProvidedExportTable,
     top_level_values: *const TopLevelValueTable,
     top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+    template_root_evidence: []const ?artifact_serialize.Span,
+    platform_solutions: []const ModuleEnv.PlatformRequirementSolution,
     platform_app_relation: ?PlatformAppRelationKey,
     platform_required_declarations: *const PlatformRequiredDeclarationTable,
     validation: can.Can.Validation,
@@ -2531,6 +2539,10 @@ fn appendPublishedEntrypointRoots(
                 checked_types,
                 top_level_values,
                 top_level_procedure_bindings,
+                callable_eval_templates,
+                entry_wrappers,
+                template_root_evidence,
+                platform_solutions,
             );
         },
         .type_module,
@@ -2550,6 +2562,10 @@ fn appendExposedAppProcedureRoots(
     checked_types: *const CheckedTypePublication,
     top_level_values: *const TopLevelValueTable,
     top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+    template_root_evidence: []const ?artifact_serialize.Span,
+    platform_solutions: []const ModuleEnv.PlatformRequirementSolution,
 ) Allocator.Error!void {
     const module_env = module.moduleEnvConst();
     // `exports` is canonicalization's exact app-header `provides` inventory.
@@ -2567,6 +2583,15 @@ fn appendExposedAppProcedureRoots(
             .procedure_binding => |binding| binding,
             .const_ref => continue,
         };
+        if (!appProcedureRootIsInstantiated(
+            def_idx,
+            procedure_binding,
+            top_level_procedure_bindings,
+            callable_eval_templates,
+            entry_wrappers,
+            template_root_evidence,
+            platform_solutions,
+        )) continue;
         try appendRoot(requests, allocator, .{
             .module_idx = module.moduleIndex(),
             .kind = .runtime_entrypoint,
@@ -2578,6 +2603,29 @@ fn appendExposedAppProcedureRoots(
             .procedure_binding = procedure_binding,
         });
     }
+}
+
+/// Whether an app-provided procedure has an instantiation to root. A scheme
+/// whose codec requirements require instantiation has no template-root
+/// evidence; only a successful platform requirement on the definition supplies
+/// its instantiated root edge. Without one, nothing can instantiate the
+/// procedure, so it is not a root (design.md, the app runtime-entrypoint inventory).
+fn appProcedureRootIsInstantiated(
+    def_idx: CIR.Def.Idx,
+    procedure_binding: TopLevelProcedureBindingRef,
+    top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+    template_root_evidence: []const ?artifact_serialize.Span,
+    platform_solutions: []const ModuleEnv.PlatformRequirementSolution,
+) bool {
+    for (platform_solutions) |solution| {
+        if (solution.def == def_idx and solution.is_function and solution.outcome == .success) return true;
+    }
+    const template_ref = procedureTemplateForTopLevelBinding(top_level_procedure_bindings, procedure_binding) orelse
+        aliasBindingWrapperTemplate(procedure_binding, top_level_procedure_bindings, callable_eval_templates, entry_wrappers) orelse
+        return true;
+    return template_root_evidence[@backingInt(template_ref.template)] != null;
 }
 
 fn procedureTemplateForRootSource(
@@ -2667,6 +2715,16 @@ fn aliasRootWrapperTemplate(
     entry_wrappers: *const EntryWrapperTable,
 ) ?canonical.ProcedureTemplateRef {
     const binding_ref = request.procedure_binding orelse return null;
+    return aliasBindingWrapperTemplate(binding_ref, top_level_procedure_bindings, callable_eval_templates, entry_wrappers);
+}
+
+/// The entry wrapper template of a procedure binding that is an exact alias.
+fn aliasBindingWrapperTemplate(
+    binding_ref: TopLevelProcedureBindingRef,
+    top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+) ?canonical.ProcedureTemplateRef {
     return switch (top_level_procedure_bindings.get(binding_ref).body) {
         .callable_eval_template => |template_id| blk: {
             const template = callable_eval_templates.templates.items()[@backingInt(template_id)];
@@ -15623,6 +15681,7 @@ const EvidencePass = struct {
                 if (call.resolution != .pending) continue;
                 const step = try self.resolveVarObligation(
                     self.types.resolveVar(forwarded.dispatcher_var).var_,
+                    self.types.resolveVar(forwarded.dispatcher_var).var_,
                     call.method,
                     null,
                     forwarded.evidence_var,
@@ -15952,7 +16011,7 @@ const EvidencePass = struct {
             try self.evidence_params_pool.append(self.allocator, .{
                 .callable_contracts = .{ .start = contract_start, .len = @intCast(param.callable_contracts.len) },
                 .method = try self.names.internMethodIdent(idents, param.constraint.fn_name),
-                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, if (source == .open_row_value) self.openRowValueOf(param.constraint) orelse param.dispatcher_var else param.dispatcher_var) orelse
+                .dispatcher_ty = self.checked_types.rootForSourceVar(self.module, if (source == .open_row_value) param.constraint.openRowValue().? else param.dispatcher_var) orelse
                     checkedArtifactInvariant("checked evidence parameter dispatcher type was not published", .{}),
                 .callable_ty = self.checked_types.rootForSourceVar(self.module, param.constraint.fn_var) orelse
                     checkedArtifactInvariant("checked evidence parameter callable type was not published", .{}),
@@ -16064,6 +16123,7 @@ const EvidencePass = struct {
         self: *EvidencePass,
         chain: []const ChainLevel,
         dispatcher_root: Var,
+        called_value: Var,
         method: canonical.MethodNameId,
         constraint_fn_var: ?Var,
     ) Allocator.Error!?struct {
@@ -16072,7 +16132,7 @@ const EvidencePass = struct {
         callable_contract: ?u32 = null,
     } {
         for (chain, 0..) |level, depth| {
-            if (try self.paramIndexFor(level, dispatcher_root, method, constraint_fn_var)) |match| {
+            if (try self.paramIndexFor(level, dispatcher_root, called_value, method, constraint_fn_var)) |match| {
                 return .{
                     .index = .{ .depth = @intCast(depth), .index = @intCast(match.index) },
                     .callable_relation = match.callable_relation,
@@ -16126,6 +16186,7 @@ const EvidencePass = struct {
         self: *EvidencePass,
         level: ChainLevel,
         dispatcher_root: Var,
+        called_value: Var,
         method: canonical.MethodNameId,
         constraint_fn_var: ?Var,
     ) Allocator.Error!?struct {
@@ -16149,12 +16210,8 @@ const EvidencePass = struct {
             if (try self.names.internMethodIdent(idents, param.constraint.fn_name) != method) continue;
             // A row variable holds one requirement per record or tag union
             // ending in it; the relation's own value names which.
-            if (param.constraint.receiver == .open_row_value) {
-                if (constraint_fn_var) |fn_var| {
-                    const stated = self.openRowValueOf(param.constraint) orelse continue;
-                    const called = self.openRowValueOfCallable(fn_var) orelse continue;
-                    if (self.types.resolveVar(stated).var_ != self.types.resolveVar(called).var_) continue;
-                }
+            if (param.constraint.openRowValue()) |stated| {
+                if (constraint_fn_var != null and self.types.resolveVar(stated).var_ != self.types.resolveVar(called_value).var_) continue;
             }
             if (same_method_fallback == null) same_method_fallback = @intCast(k);
             if (constraint_fn_root) |fn_root| {
@@ -16486,9 +16543,9 @@ const EvidencePass = struct {
                         .root_default => if (try self.rootDefaultObligation(flex.constraints, dispatcher_ty, method, structural_kind, constraint_fn_var)) |step| return step,
                         .defer_resolution, .commit => {},
                     }
-                    return self.resolveVarObligation(resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
+                    return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
                 },
-                .rigid => return self.resolveVarObligation(resolved.var_, method, structural_kind, constraint_fn_var, chain, policy),
+                .rigid => return self.resolveVarObligation(resolved.var_, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy),
                 // A transparent alias dispatches exactly as its backing does
                 // (design.md "Type Alias Invariant"), including a backing that
                 // is a where-constrained variable. `dispatcher_ty` stays the
@@ -16503,7 +16560,7 @@ const EvidencePass = struct {
                     // holds the requirement (design.md "Methods On Open Rows").
                     switch (flat) {
                         .record, .tag_union => if (self.openRowOfStructure(resolved.var_)) |row| {
-                            return self.resolveVarObligation(row, method, structural_kind, constraint_fn_var, chain, policy);
+                            return self.resolveVarObligation(row, resolved.var_, method, structural_kind, constraint_fn_var, chain, policy);
                         },
                         .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => {},
                     }
@@ -16582,16 +16639,19 @@ const EvidencePass = struct {
         };
     }
 
+    /// `called_value` is the value the relation dispatches on: `dispatcher_root`
+    /// itself, or the record or tag union whose row ends in it.
     fn resolveVarObligation(
         self: *EvidencePass,
         dispatcher_root: Var,
+        called_value: Var,
         method: canonical.MethodNameId,
         structural_kind: ?static_dispatch.StructuralKind,
         constraint_fn_var: ?Var,
         chain: []const ChainLevel,
         policy: UnpinnedPolicy,
     ) Allocator.Error!ObligationStep {
-        if (try self.chainParamIndex(chain, dispatcher_root, method, constraint_fn_var)) |match| {
+        if (try self.chainParamIndex(chain, dispatcher_root, called_value, method, constraint_fn_var)) |match| {
             const independent_callable = match.callable_relation != .exact;
             const owner = chain[match.index.depth].params[match.index.index].published_index orelse
                 checkedArtifactInvariant("forwarded evidence owner was not published", .{});
@@ -17407,21 +17467,6 @@ const EvidencePass = struct {
         return evidence;
     }
 
-    /// The record or tag union a requirement a row variable holds is about:
-    /// its method's first argument.
-    fn openRowValueOf(self: *EvidencePass, constraint: types.StaticDispatchConstraint) ?Var {
-        return self.openRowValueOfCallable(constraint.fn_var);
-    }
-
-    /// The value a method callable is called on: its first argument; null
-    /// for an erroneous signature.
-    fn openRowValueOfCallable(self: *EvidencePass, fn_var: Var) ?Var {
-        const func = self.types.resolveThroughAliases(fn_var).desc.content.unwrapFunc() orelse return null;
-        const args = self.types.sliceVars(func.args);
-        if (args.len == 0) return null;
-        return args[0];
-    }
-
     /// The row variable a record's or tag union's row ends in, when that row
     /// is still open: a rigid, or a flex that is not an uncommitted record
     /// tail or an annotation's implicitly opened row.
@@ -17462,11 +17507,12 @@ const EvidencePass = struct {
         // exactly like an unpaired receiver.
         const fresh_fn = self.pairForResolved(pairs, fn_root) orelse param.constraint.fn_var;
         // A requirement a row variable holds is about the record or tag union
-        // that row ends: at this use, the value its method's copy is called on
-        // (design.md "Methods On Open Rows").
-        if (param.constraint.receiver == .open_row_value) {
-            const func = self.types.resolveThroughAliases(fresh_fn).desc.content.unwrapFunc() orelse unreachable; // a requirement's method variable is a function type
-            return try self.evidenceContext(param, self.types.sliceVars(func.args)[0], fresh_fn);
+        // that row ends: at this use, that value's copy, which is paired like
+        // a callable, so an unpaired value is shared with the use (design.md
+        // "Methods On Open Rows").
+        if (param.constraint.openRowValue()) |value| {
+            const fresh_value = self.pairForResolved(pairs, self.types.resolveVar(value).var_) orelse value;
+            return try self.evidenceContext(param, fresh_value, fresh_fn);
         }
         return try self.evidenceContext(param, fresh_dispatcher, fresh_fn);
     }
@@ -21038,7 +21084,8 @@ pub const PlatformAppRelation = struct {
     app_artifact: CheckedModuleDigest,
     relations: []const PlatformRequirementRelationInput,
     bindings: []const PlatformRequiredBindingInput,
-    /// Requires-clause indices whose app-side requirement check failed. These
+    /// Requires-clause indices whose app-side requirement check failed, or
+    /// whose app procedure binding checking rejected. These
     /// are explicit checked-error facts: platform required lookups at these
     /// indices lower to a runtime crash, while successful sibling bindings
     /// remain fully linked.
@@ -24846,6 +24893,17 @@ fn buildPlatformAppRelationFromDeclarations(
         };
         if (builtin.mode == .debug) {
             std.debug.assert(top_level.pattern == solution.pattern);
+        }
+
+        // The requirement's type was solved, but the app rejected the
+        // procedure binding that supplies it (its body became a checked
+        // error), so the requirement supplies no procedure either.
+        switch (top_level.value) {
+            .procedure_binding => |binding| if (app_artifact.top_level_procedure_bindings.get(binding).body == .checked_error) {
+                try checked_error_requires.append(allocator, declaration.requires_idx);
+                continue;
+            },
+            .const_ref => {},
         }
 
         const relation_id: PlatformRequirementRelationId = @fromBackingInt(@intCast(@as(u32, @intCast(relations.items.len))));

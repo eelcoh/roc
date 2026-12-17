@@ -140,6 +140,12 @@ pub const CompileConfig = struct {
     /// When non-null, LLVM times each pass and code generation stage, and its
     /// report is written here.
     time_report: ?*TimeReport = null,
+    /// Above 1, code generation of a large module splits across this many
+    /// threads, writing `output_path` and then `extra_output_paths` in order.
+    /// `objects_written` receives how many of those paths hold objects.
+    codegen_threads: u32 = 1,
+    extra_output_paths: []const [:0]const u8 = &.{},
+    objects_written: ?*usize = null,
 };
 
 /// Receives LLVM's per-pass timing report from `compileBitcodeToObject`.
@@ -230,6 +236,12 @@ const ZigLLVMEmitOptions = extern struct {
     coverage: ZigLLVMCoverageOptions,
     no_target_libcalls: bool,
     lower_memory_intrinsics_to_loops: bool,
+    /// See `ZigLLVMEmitOptions` in zig_llvm.h: with `codegen_threads` above 1,
+    /// code generation of a large module may write extra objects.
+    extra_bin_filenames: ?[*]const [*:0]const u8 = null,
+    extra_bin_filename_count: c_uint = 0,
+    codegen_threads: c_uint = 1,
+    bin_files_written: ?*c_uint = null,
 };
 
 // LLVM Code Generation Optimization Levels
@@ -295,7 +307,7 @@ const llvm_externs = if (llvm_available) struct {
     // Functions for linking builtin bitcode into the app module so the optimizer
     // can inline builtin calls (e.g. list_append_unsafe) instead of leaving them
     // as opaque external calls.
-    extern fn LLVMCreateMemoryBufferWithMemoryRangeCopy(data: [*]const u8, len: usize, name: [*:0]const u8) ?*anyopaque;
+    extern fn LLVMCreateMemoryBufferWithMemoryRange(data: [*]const u8, len: usize, name: [*:0]const u8, requires_null_terminator: c_int) ?*anyopaque;
     extern fn LLVMParseBitcode2(mem_buf: ?*anyopaque, out_module: *?*anyopaque) c_int;
     extern fn LLVMLinkModules2(dest: ?*anyopaque, src: ?*anyopaque) c_int;
     extern fn LLVMGetFirstFunction(module: ?*anyopaque) ?*anyopaque;
@@ -540,6 +552,16 @@ fn isPrivateRuntimeRoutine(name: []const u8) bool {
     return false;
 }
 
+/// Parse bitcode embedded in this executable into a new module. The memory
+/// buffer only views `bitcode`, and parsing materializes the whole module, so
+/// the buffer is disposed of before returning.
+fn parseEmbeddedBitcode(bitcode: []const u8, name: [*:0]const u8, out_module: *?*anyopaque) bool {
+    const externs = llvm_externs;
+    const buffer = externs.LLVMCreateMemoryBufferWithMemoryRange(bitcode.ptr, bitcode.len, name, 0);
+    defer externs.LLVMDisposeMemoryBuffer(buffer);
+    return externs.LLVMParseBitcode2(buffer, out_module) == 0;
+}
+
 /// Link the private runtime into `module` and give each routine of
 /// `shim_symbols.llvm_private_runtime_set` it defines internal linkage, kept
 /// through `llvm.compiler.used`. LLVM's code generator introduces its calls to
@@ -550,9 +572,8 @@ fn isPrivateRuntimeRoutine(name: []const u8) bool {
 /// before linking and remains only where a routine uses it.
 fn linkPrivateRuntime(module: ?*anyopaque, bitcode: []const u8, target_triple_z: [*:0]const u8) bool {
     const externs = llvm_externs;
-    const buffer = externs.LLVMCreateMemoryBufferWithMemoryRangeCopy(bitcode.ptr, bitcode.len, "roc-llvm-private-runtime-bc");
     var runtime_module: ?*anyopaque = null;
-    if (externs.LLVMParseBitcode2(buffer, &runtime_module) != 0) return false;
+    if (!parseEmbeddedBitcode(bitcode, "roc-llvm-private-runtime-bc", &runtime_module)) return false;
     externs.LLVMSetTarget(runtime_module, target_triple_z);
     externs.LLVMSetDataLayout(runtime_module, externs.LLVMGetDataLayoutStr(module));
     if (externs.LLVMGetNamedGlobal(runtime_module, "llvm.used")) |used| externs.LLVMDeleteGlobal(used);
@@ -746,15 +767,16 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
             return false;
         }
 
-        const bc_buf = externs.LLVMCreateMemoryBufferWithMemoryRangeCopy(builtins_bc.ptr, builtins_bc.len, "roc-builtins-bc");
         var builtins_module: ?*anyopaque = null;
-        if (externs.LLVMParseBitcode2(bc_buf, &builtins_module) == 0) {
+        // Every exit before builtins_module is linked into module disposes of
+        // it; linking destroys it, so linking clears this.
+        defer if (builtins_module) |unlinked| externs.LLVMDisposeModule(unlinked);
+        if (parseEmbeddedBitcode(builtins_bc, "roc-builtins-bc", &builtins_module)) {
             externs.LLVMSetTarget(builtins_module, target_triple_z.ptr);
             externs.LLVMSetDataLayout(builtins_module, externs.LLVMGetDataLayoutStr(module));
             if (selectSha256RoundsBitcode(config.target.ptrBitWidth(), linked_builtins.sha256_rounds)) |rounds_bc| {
-                const rounds_buf = externs.LLVMCreateMemoryBufferWithMemoryRangeCopy(rounds_bc.ptr, rounds_bc.len, "roc-sha256-rounds-bc");
                 var rounds_module: ?*anyopaque = null;
-                if (externs.LLVMParseBitcode2(rounds_buf, &rounds_module) != 0) {
+                if (!parseEmbeddedBitcode(rounds_bc, "roc-sha256-rounds-bc", &rounds_module)) {
                     std.log.err("Failed to parse SHA-256 rounds bitcode", .{});
                     return false;
                 }
@@ -768,9 +790,8 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                 }
             }
             if (selectUtf8KernelBitcode(config.target.ptrBitWidth(), linked_builtins.utf8_kernel)) |kernel_bc| {
-                const kernel_buf = externs.LLVMCreateMemoryBufferWithMemoryRangeCopy(kernel_bc.ptr, kernel_bc.len, "roc-utf8-kernel-bc");
                 var kernel_module: ?*anyopaque = null;
-                if (externs.LLVMParseBitcode2(kernel_buf, &kernel_module) != 0) {
+                if (!parseEmbeddedBitcode(kernel_bc, "roc-utf8-kernel-bc", &kernel_module)) {
                     std.log.err("Failed to parse UTF-8 kernel bitcode", .{});
                     return false;
                 }
@@ -871,7 +892,9 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
             }
 
             externs.ZigLLVMRunGlobalDCE(builtins_module);
-            if (externs.LLVMLinkModules2(module, builtins_module) == 0) {
+            const link_failed = externs.LLVMLinkModules2(module, builtins_module) != 0;
+            builtins_module = null;
+            if (!link_failed) {
                 // Resolve @export aliases (clean builtin name -> dev_wrappers.* fn)
                 // so calls target the real function directly and can be inlined.
                 var alias = externs.LLVMGetFirstGlobalAlias(module);
@@ -1032,6 +1055,11 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
     // The glue `malloc`s the report and hands ownership to us on success.
     var llvm_time_report: ?[*:0]u8 = null;
 
+    const extra_bin_filenames = try gpa.alloc([*:0]const u8, config.extra_output_paths.len);
+    defer gpa.free(extra_bin_filenames);
+    for (extra_bin_filenames, config.extra_output_paths) |*c_path, path| c_path.* = path.ptr;
+    var bin_files_written: c_uint = 0;
+
     const emit_options = ZigLLVMEmitOptions{
         // App object debug output is controlled by the user's --debug flag.
         .is_debug = config.debug,
@@ -1049,6 +1077,10 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         .coverage = coverage_options,
         .no_target_libcalls = config.no_target_libcalls,
         .lower_memory_intrinsics_to_loops = config.lower_memory_intrinsics_to_loops,
+        .extra_bin_filenames = extra_bin_filenames.ptr,
+        .extra_bin_filename_count = @intCast(extra_bin_filenames.len),
+        .codegen_threads = config.codegen_threads,
+        .bin_files_written = &bin_files_written,
     };
 
     // LLVM keeps this limit in process-wide options that code generation
@@ -1074,6 +1106,7 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         report.text = try report.allocator.dupe(u8, std.mem.span(llvm_text));
     }
 
+    if (config.objects_written) |written| written.* = bin_files_written;
     std.log.debug("Successfully compiled bitcode to object file: {s}", .{config.output_path});
     return true;
 }
@@ -1111,7 +1144,7 @@ pub fn isLLVMAvailable() bool {
 // --- Error Reporting Helpers ---
 
 fn renderLLVMNotAvailableError(allocator: Allocator, config: reporting.ReportingConfig) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "LLVM Not Available", "LLVM is not available at compile time.", .fatal);
+    var report = try reporting.Report.init(allocator, "LLVM Not Available", "LLVM is not available at compile time.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1129,7 +1162,7 @@ fn renderFileNotAccessibleError(
     err: std.Io.Dir.AccessError,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "File Not Accessible", "Input bitcode file does not exist or is not accessible.", .fatal);
+    var report = try reporting.Report.init(allocator, "File Not Accessible", "Input bitcode file does not exist or is not accessible.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1150,7 +1183,7 @@ fn renderLLVMError(
     llvm_message: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, title, message, .fatal);
+    var report = try reporting.Report.init(allocator, title, message, .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1165,7 +1198,7 @@ fn renderTargetError(
     llvm_message: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "Invalid Target", "Failed to get LLVM target for triple.", .fatal);
+    var report = try reporting.Report.init(allocator, "Invalid Target", "Failed to get LLVM target for triple.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1184,7 +1217,7 @@ fn renderTargetMachineError(
     features: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "Target Machine Error", "Failed to create LLVM target machine with configuration.", .fatal);
+    var report = try reporting.Report.init(allocator, "Target Machine Error", "Failed to create LLVM target machine with configuration.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();
@@ -1217,7 +1250,7 @@ fn renderEmitError(
     llvm_message: []const u8,
     config: reporting.ReportingConfig,
 ) Allocator.Error!void {
-    var report = try reporting.Report.init(allocator, "Object File Emit Error", "Failed to emit object file.", .fatal);
+    var report = try reporting.Report.init(allocator, "Object File Emit Error", "Failed to emit object file.", .fatal, .build);
     defer report.deinit();
 
     try report.document.addLineBreak();

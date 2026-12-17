@@ -3,7 +3,502 @@
 const TestCase = @import("parallel_runner.zig").TestCase;
 
 /// Eval regression cases.
-pub const tests = [_]TestCase{
+pub const tests = regression_cases ++
+    underEachStrategy(var_reassigned_in_if_condition) ++
+    underEachStrategy(var_reassigned_in_else_if_conditions) ++
+    underEachStrategy(var_reassigned_in_tail_if_condition) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
+    underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_guard) ++
+    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives) ++
+    underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method) ++
+    underEachStrategy(field_name_used_as_function_value) ++
+    underEachStrategy(field_names_intrinsics_used_as_function_values) ++
+    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value);
+
+/// `case` lowered with specialization, then without (`--specialize=no`).
+/// The wasm evaluator runs a module without the Boxy runtime object that a
+/// `roc build` links in, so the unspecialized variant runs on the native
+/// backends.
+fn underEachStrategy(comptime case: TestCase) [2]TestCase {
+    var boxy = case;
+    boxy.name = case.name ++ " (specialize=no)";
+    boxy.specialization_strategy = .boxy;
+    boxy.skip.wasm = true;
+    return .{ case, boxy };
+}
+
+// A call-site intrinsic used as a function value is specialized through its
+// wrapper procedure, whose body is the one a checked call generates in place.
+// `.map(Encoding.FieldName.name)` in a custom format's `parse_record_field`
+// is such a use.
+const field_name_used_as_function_value: TestCase = .{
+    .name = "Encoding.FieldName.name passed as a function value in a custom record format",
+    .source_kind = .module,
+    .source =
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                names = List.from_iter(fields.iter()).map(Encoding.FieldName.name)
+    \\                if names == ["foo_bar"] {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+// Every FieldNames intrinsic passed as a function value to a generic helper,
+// whose open `_shape` row defers each wrapper body until its draft is sealed.
+const field_names_intrinsics_used_as_function_values: TestCase = .{
+    .name = "every FieldNames intrinsic passed as a function value through a generic helper",
+    .source_kind = .module,
+    .source =
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                renamed = apply2(Encoding.FieldName.FieldNames.rename_fields, fields, |name| if name == "foo_bar" "foo-bar" else name)
+    \\                shortest = apply1(Encoding.FieldName.FieldNames.shortest_name, renamed)
+    \\                longest = apply1(Encoding.FieldName.FieldNames.longest_name, renamed)
+    \\                all = List.from_iter(apply1(Encoding.FieldName.FieldNames.iter, renamed))
+    \\                sized = List.from_iter(apply2(Encoding.FieldName.FieldNames.for_size, renamed, 7))
+    \\                if shortest == 7 and longest == 7 and all.map(Encoding.FieldName.name) == ["foo-bar"] and sized.map(Encoding.FieldName.name) == ["foo-bar"] {
+    \\                    match sized.first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\apply1 : (a -> b), a -> b
+    \\apply1 = |f, a| f(a)
+    \\
+    \\apply2 : (a, b -> c), a, b -> c
+    \\apply2 = |f, a, b| f(a, b)
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+// `ParseTagUnionSpec.parse` passed as a function value: its wrapper body
+// generates the payload parsers under the codec contract its specialization
+// inherits from the format method that used it.
+const parse_tag_union_spec_parse_used_as_function_value: TestCase = .{
+    .name = "ParseTagUnionSpec.parse passed as a function value in a custom format's parse_tag_union",
+    .source_kind = .module,
+    .source =
+    \\apply2 = |f, a, b| f(a, b)
+    \\
+    \\Format := [Default].{
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [MissingRequired])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            FieldValue(value) => Ok({ value, rest: Done })
+    \\            _ => Err(MissingRequired)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [MissingRequired])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [MissingRequired],
+    \\    )
+    \\    parse_record_field = |_, _, state|
+    \\        match state {
+    \\            FieldValue(_) => Ok(TryField({ name: "foo!", rest: state }))
+    \\            Done => Ok(Done(state))
+    \\            Tag(_) => Err(MissingRequired)
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [MissingRequired])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [MissingRequired])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\
+    \\    missing_field : Format, Str -> [MissingRequired]
+    \\    missing_field = |_, _| MissingRequired
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name.concat("!")
+    \\
+    \\    parse_tag_union = |format, spec, state|
+    \\        match state {
+    \\            Tag(tag_name) => {
+    \\                apply2(Encoding.ParseTagUnionSpec.parse,
+    \\                    spec,
+    \\                    {
+    \\                        tag: tag_name,
+    \\                        encoding: format,
+    \\                        state: State.FieldValue("payload"),
+    \\                        start_payloads: |payload_state, _count| Ok(payload_state),
+    \\                        next_payload: |payload_state, _index, _count| Ok(payload_state),
+    \\                        finish_payloads: |payload_state, _count| Ok(payload_state),
+    \\                        missing: MissingRequired,
+    \\                    },
+    \\                )
+    \\            }
+    \\            _ => Err(MissingRequired)
+    \\        }
+    \\}
+    \\
+    \\State := [Tag(Str), FieldValue(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [MissingRequired])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [MissingRequired])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Tag(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try([One({ foo : Str }), Two], [MissingRequired])
+    \\main = parse("One")
+    ,
+    .expected = .{ .inspect_str = "Ok(One({ foo: \"payload\" }))" },
+};
+
+// A top-level nominal record destructure in an imported type module must
+// materialize its required extraction roots so associated methods can read its
+// binders.
+const imported_top_level_nominal_record_destructure_read_from_method: TestCase = .{
+    .name = "imported top-level nominal record destructuring read from associated method",
+    .source_kind = .module,
+    .imports = &.{.{
+        .name = "T100",
+        .source =
+        \\v101000 : T100.T100004
+        \\v101000 = { ..(T100.T100004.{ r0: False, r1: T100.A100000 }), r0: False }
+        \\T100.T100004.{ r0: v101001, r1: v101002, r3: _ } = v101000
+        \\T100 := [A100000, A100001(U64), A100002({}), A100003({ r0 : Bool, r3 ?: U64 })].{
+        \\    T100004 := { r0 : Bool, r1 : T100, r3 ?: U64 }
+        \\    f110000 : Bool -> Bool
+        \\    f110000 = |_v110001| v101001
+        \\}
+        ,
+    }},
+    .source =
+    \\import T100
+    \\
+    \\main = T100.f110000(True)
+    ,
+    .expected = .{ .inspect_str = "False" },
+};
+
+// An `if` condition runs before both of its sides, so the branches and the
+// code after the `if` read a variable the condition reassigns at the version
+// it leaves.
+const var_reassigned_in_if_condition: TestCase = .{
+    .name = "a var reassigned in an if condition keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } { $x } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Each later level of an `if` chain starts from the versions every earlier
+// condition left.
+const var_reassigned_in_else_if_conditions: TestCase = .{
+    .name = "a var reassigned in each condition of an else-if chain keeps each value",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 5
+    \\    } { $x } else if {
+    \\        $x = $x * 10
+    \\        $x == 20
+    \\    } { $x + 1 } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(4), f(1), f(2))
+    ,
+    .expected = .{ .inspect_str = "(5005, 21020, 130030)" },
+};
+
+// In tail position every branch returns, and still starts from the version
+// the condition leaves.
+const var_reassigned_in_tail_if_condition: TestCase = .{
+    .name = "a var reassigned in a tail if condition keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    if {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } { $x } else { $x + 100 }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A match scrutinee runs before every guard and branch, so they and the code
+// after the match read a variable the scrutinee reassigns at the version it
+// leaves.
+const var_reassigned_in_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Alternatives sharing one body, and a guard, read the scrutinee's version
+// too.
+const var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in guards and shared arms",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x * 2
+    \\        if $x > 4 Red else if $x > 2 Green else Blue
+    \\    } {
+    \\        Red | Green => $x
+    \\        Blue if $x > 0 => $x + 100
+    \\        Blue => 7
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(3), f(0))
+    ,
+    .expected = .{ .inspect_str = "(102002, 6006, 7000)" },
+};
+
+const var_reassigned_in_tail_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a tail match scrutinee keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    match {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A guard runs before its branch body, which reads a variable the guard
+// reassigns at the version it leaves.
+const var_reassigned_in_match_guard: TestCase = .{
+    .name = "a var reassigned in a match guard keeps that value in its branch and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match n {
+    \\        k if {
+    \\            $x = $x + 1
+    \\            k > 0
+    \\        } => $x
+    \\        _ => 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 6006)" },
+};
+
+// A guard of several alternatives sharing one body, reassigning a
+// reference-counted var.
+const refcounted_var_reassigned_in_guard_of_alternatives: TestCase = .{
+    .name = "a refcounted var reassigned in a guard of alternatives keeps that value in their body and after",
+    .source_kind = .module,
+    .source =
+    \\f : List(Str), Str -> Str
+    \\f = |items, sep| {
+    \\    var $acc = Str.concat("start", sep)
+    \\    tag = match items {
+    \\        [first, ..] | [_, first] if {
+    \\            $acc = Str.concat($acc, first)
+    \\            Str.count_utf8_bytes(first) > 2
+    \\        } => Str.concat($acc, "!")
+    \\        [] => "none"
+    \\        _ => "other"
+    \\    }
+    \\    "${tag}|${$acc}"
+    \\}
+    \\
+    \\main = (f(["hello", "x"], ":"), f([], ":"))
+    ,
+    .expected = .{ .inspect_str = "(\"start:hello!|start:hello\", \"none|start:\")" },
+};
+
+const regression_cases = [_]TestCase{
     .{
         // `Str.from_utf8_lossy` returns independently owned storage. The Wasm
         // lowering must not reinterpret the consumed List allocation as the
@@ -1854,5 +2349,55 @@ pub const tests = [_]TestCase{
         \\main = count.len()
         ,
         .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // `x` reads `f` without calling it and `f` reads `x`, so they are
+        // one binding group. `x` is a value, so it stays weak in the group's
+        // shared generalization: one number type, defaulted to `Dec`, and no
+        // polymorphic constant whose instance root seals that type to `[]`.
+        .name = "a value in a recursive group with a function is weak",
+        .source_kind = .module,
+        .source =
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    3
+        \\}
+        \\
+        \\main = f({}) + x
+        ,
+        .expected = .{ .inspect_str = "6.0" },
+    },
+    .{
+        // Found by the check-syntax fuzzer. `dbg` inspects its operand's
+        // value, so an operand rejected by a type mismatch retires the `dbg`
+        // (design.md "Erroneous Call Operand Retirement"). Lowering the
+        // compile-time root `shown` must not inspect a value of the
+        // erroneous type.
+        .name = "dbg expression over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = dbg Str.concat(1.U8, "x")
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
+    },
+    .{
+        // The statement form: a `dbg` statement over a rejected operand is
+        // rejected like an expression statement over one, and evaluates the
+        // operand's runtime error.
+        .name = "dbg statement over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = {
+        \\    dbg Str.concat(1.U8, "x")
+        \\    {}
+        \\}
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
     },
 };
