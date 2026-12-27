@@ -18849,6 +18849,14 @@ fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
     );
     defer session.deinit();
 
+    if (repl_args.json) { // punkroc: `punk repl`'s engine
+        defer ctx.io.flush();
+        return punk_roc.repl.serve(ctx.gpa, ctx.io.std_io, stdout, &session) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CliError,
+        };
+    }
+
     if (mode == .interactive) {
         try stdout.writeAll(if (use_color) REPL_WELCOME_COLOR else REPL_WELCOME_PLAIN);
         try stdout.writeAll(REPL_SHORT_INSTRUCTIONS);
