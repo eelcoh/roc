@@ -340,6 +340,7 @@ pub const ExperimentalLspArgs = struct {
 /// Arguments for `roc repl`
 pub const ReplArgs = struct {
     opt: OptLevel = default_dev_opt,
+    json: bool = false, // punkroc: answer requests in JSON lines (the engine of `punk repl`)
     specialization_strategy: ?SpecializationStrategy = null, // accepted so one command line serves every command; REPL evaluation ignores it
 };
 
@@ -1004,6 +1005,7 @@ const commands = [_]Command{
         .flags = &.{
             .{ .name = "--opt", .form = .attached, .field = "opt", .value_name = "<opt>", .help = "Execution mode:" },
             specialize_flag,
+            .{ .name = "--json", .field = "json", .help = "Answer requests in JSON lines on stdin and stdout (the engine of `punk repl`)" },
         },
     },
     .{
@@ -2166,6 +2168,11 @@ test "roc repl" {
         const result = try parse(gpa, testing.io, &[_][]const u8{"repl"});
         defer result.deinit(gpa);
         try testing.expectEqual(.repl, std.meta.activeTag(result));
+    }
+    {
+        const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "--json" });
+        defer result.deinit(gpa);
+        try testing.expect(result.repl.json);
     }
     {
         const result = try parse(gpa, testing.io, &[_][]const u8{ "repl", "foo.roc" });

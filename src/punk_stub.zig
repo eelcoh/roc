@@ -36,3 +36,9 @@ pub const json = struct {
         try stdout.print("{{\"error\": \"this compiler was built without punk\"}}\n", .{});
     }
 };
+
+pub const repl = struct {
+    pub fn serve(_: std.mem.Allocator, _: std.Io, stdout: *std.Io.Writer, _: anytype) !void {
+        try stdout.print("{{\"error\": \"this compiler was built without punk\"}}\n", .{});
+    }
+};
